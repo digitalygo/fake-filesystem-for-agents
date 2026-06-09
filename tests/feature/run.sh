@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
-# run.sh — bootstrap feature test layer for Plan 1.
+# run.sh — feature test layer.
 #
-# Validates compose infrastructure state through real runtime boundaries.
-# Does NOT pretend API or DB migrations exist. Verifies truthful Plan 1
-# behavior: postgres starts healthy, blob-storage starts healthy,
-# blob-storage-init creates the bucket, and containers respond to healthchecks.
-#
+# Validates compose infrastructure state and runs Go feature integration tests
+# against real services inside Docker on the compose network.
 # Requires: docker compose.
 # Usage:
 #   ./tests/feature/run.sh
@@ -15,6 +12,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 COMPOSE_FILE="${REPO_ROOT}/compose.yaml"
 HEALTH_TIMEOUT=90
+GO_IMAGE="golang:1.26.4-alpine3.22@sha256:727cfc3c40be55cd1bc9a4a059406b28a059857e3be752aa9d09531e12c20c56"
 
 PASS=0
 FAIL=0
@@ -22,7 +20,6 @@ FAIL=0
 pass() { PASS=$((PASS + 1)); echo "  PASS: $1"; }
 fail() { FAIL=$((FAIL + 1)); echo "  FAIL: $1"; }
 
-# Force clean state before starting.
 docker compose -f "${COMPOSE_FILE}" down --volumes --remove-orphans 2>/dev/null || true
 
 cleanup() {
@@ -32,31 +29,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== feature: bootstrap infrastructure validation ==="
+echo "=== feature: infrastructure validation ==="
 
-# Pre-flight: compose file must exist.
 if [ ! -f "${COMPOSE_FILE}" ]; then
   fail "compose.yaml not found"
   exit 1
 fi
 pass "compose.yaml exists"
 
-# ── start infrastructure ────────────────────────────────────────────────────
 echo ""
 echo "--- starting postgres + blob-storage ---"
 docker compose -f "${COMPOSE_FILE}" up -d postgres blob-storage 2>&1 | sed 's/^/  /'
 pass "compose up triggered"
 
-# ── wait for both services to report healthy ─────────────────────────────────
 echo ""
 echo "--- waiting up to ${HEALTH_TIMEOUT}s for all services to become healthy ---"
 ELAPSED=0
 INTERVAL=3
 ALL_HEALTHY=0
 while [ "${ELAPSED}" -lt "${HEALTH_TIMEOUT}" ]; do
-  # Check health status of both required services.
-  # Extract "Health" field from docker compose ps JSON output using only grep+sed.
-  # Format: {"Health":"healthy","Service":"postgres",...}
   PG_HEALTHY=0
   BS_HEALTHY=0
 
@@ -88,13 +79,11 @@ else
   fail "services not healthy after ${HEALTH_TIMEOUT}s"
 fi
 
-# ── compose status ──────────────────────────────────────────────────────────
 echo ""
 echo "--- compose status ---"
 docker compose -f "${COMPOSE_FILE}" ps --format 'table {{.Service}}\t{{.Status}}\t{{.Health}}' 2>&1 | sed 's/^/  /'
 pass "compose ps succeeded"
 
-# ── postgres connectivity ───────────────────────────────────────────────────
 echo ""
 echo "--- postgres connectivity ---"
 if docker compose -f "${COMPOSE_FILE}" exec -T postgres pg_isready -U vfs -d vfs 2>&1 | grep -q "accepting"; then
@@ -103,7 +92,6 @@ else
   fail "postgres not accepting connections"
 fi
 
-# ── postgres ltree extension ────────────────────────────────────────────────
 echo ""
 echo "--- postgres ltree extension ---"
 LTREE_COUNT=$(docker compose -f "${COMPOSE_FILE}" exec -T postgres \
@@ -114,8 +102,6 @@ else
   fail "ltree extension not available (got: ${LTREE_COUNT})"
 fi
 
-# ── blob-storage reachability ───────────────────────────────────────────────
-# Internal TCP port probe via nc: auth-agnostic, no host port exposure needed.
 echo ""
 echo "--- blob-storage reachability ---"
 if docker compose -f "${COMPOSE_FILE}" exec -T blob-storage \
@@ -125,7 +111,6 @@ else
   fail "blob-storage port 8333 not reachable"
 fi
 
-# ── S3 auth: wrong credentials must fail ─────────────────────────────────────
 echo ""
 echo "--- s3 auth: wrong credentials must fail ---"
 if docker compose -f "${COMPOSE_FILE}" run --rm --entrypoint aws \
@@ -138,7 +123,6 @@ else
   pass "S3 ls rejected with wrong credentials"
 fi
 
-# ── blob-storage-init (bucket creation) ─────────────────────────────────────
 echo ""
 echo "--- blob-storage-init (bucket creation) ---"
 docker compose -f "${COMPOSE_FILE}" up --exit-code-from blob-storage-init blob-storage-init 2>/dev/null
@@ -149,7 +133,6 @@ else
   fail "blob-storage-init failed (exit code ${INIT_RC})"
 fi
 
-# ── S3 auth: correct credentials must succeed ────────────────────────────────
 echo ""
 echo "--- s3 auth: correct credentials must succeed ---"
 if docker compose -f "${COMPOSE_FILE}" run --rm --entrypoint aws \
@@ -160,7 +143,26 @@ else
   fail "S3 ls with correct credentials failed"
 fi
 
-# ── container runtime user ──────────────────────────────────────────────────
+echo ""
+echo "--- s3 warm-up probe ---"
+S3_READY=0
+for i in $(seq 1 30); do
+  if docker compose -f "${COMPOSE_FILE}" run --rm --entrypoint aws \
+    blob-storage-init \
+    --endpoint-url http://blob-storage:8333 --no-verify-ssl \
+    s3 ls s3://vfs-blobs 2>/dev/null; then
+    S3_READY=1
+    echo "  S3 ready after ${i}s"
+    break
+  fi
+  sleep 1
+done
+if [ "${S3_READY}" -eq 0 ]; then
+  fail "S3 not ready after 30s"
+else
+  pass "S3 warm-up completed"
+fi
+
 echo ""
 echo "--- container runtime user ---"
 PG_USER=$(docker compose -f "${COMPOSE_FILE}" exec -T postgres id -u 2>/dev/null || echo "n/a")
@@ -171,7 +173,48 @@ else
   fail "postgres UID is ${PG_USER}, expected 999"
 fi
 
-# ── summary ──────────────────────────────────────────────────────────────────
+echo ""
+echo "--- running database migrations ---"
+docker compose -f "${COMPOSE_FILE}" --profile app run --rm migrate 2>&1 | sed 's/^/  /'
+MIGRATE_RC=$?
+if [ "${MIGRATE_RC}" -eq 0 ]; then
+  pass "database migrations completed"
+else
+  fail "database migrations failed (exit code ${MIGRATE_RC})"
+fi
+
+echo ""
+echo "--- Go feature tests ---"
+COMPOSE_NETWORK=$(docker inspect vfs-postgres --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' 2>/dev/null || echo "")
+BLOB_IP=$(docker inspect vfs-blob-storage --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 2>/dev/null || echo "")
+GO_FEATURE_RC=0
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  --network "${COMPOSE_NETWORK}" \
+  --add-host "blob-storage:${BLOB_IP}" \
+  --volume "${REPO_ROOT}:/workspace" \
+  --volume "${HOME}/go/pkg/mod:/go/pkg/mod" \
+  --volume "${HOME}/.cache/go-build:/go-cache" \
+  --workdir /workspace \
+  --env GOCACHE=/go-cache \
+  --env GOMODCACHE=/go/pkg/mod \
+  --env GOPATH=/go \
+  --env GOFLAGS=-mod=readonly \
+  --env POSTGRES_DSN="postgres://vfs:vfs-dev-password@postgres:5432/vfs?sslmode=disable" \
+  --env S3_ENDPOINT="http://blob-storage:8333" \
+  --env S3_ACCESS_KEY_ID="fake-api-key" \
+  --env S3_SECRET_ACCESS_KEY="fake-api-secret" \
+  --env S3_BUCKET="vfs-blobs" \
+  --env S3_REGION="us-east-1" \
+  --env S3_USE_PATH_STYLE="true" \
+  "${GO_IMAGE}" \
+  go test -tags=feature -count=1 -timeout 120s -v ./tests/feature/ 2>&1 | sed 's/^/  /' || GO_FEATURE_RC=$?
+if [ "${GO_FEATURE_RC}" -eq 0 ]; then
+  pass "Go feature tests passed"
+else
+  fail "Go feature tests failed (exit code ${GO_FEATURE_RC})"
+fi
+
 echo ""
 echo "=== feature test results: ${PASS} passed, ${FAIL} failed ==="
 
