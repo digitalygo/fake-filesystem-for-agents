@@ -1,0 +1,54 @@
+# Build artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+api
+migrate
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of go coverage
+*.out
+
+# Go workspace
+go.work
+go.work.sum
+
+# Local development
+.env
+.env.*
+
+# IDE and editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Docker
+Dockerfile*
+compose*.yaml
+compose*.yml
+.dockerignore
+
+# Git
+.git/
+.gitignore
+.gitattributes
+
+# Markdown lint configuration (not needed in image)
+.markdownlint.json
+.markdownlintignore
+
+# Project documentation (not needed in image)
+substrate/
+
+# S3 credential config (compose bind-mount only, not needed in image)
+s3-config.json

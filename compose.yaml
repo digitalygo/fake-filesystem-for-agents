@@ -1,0 +1,239 @@
+# compose.yaml — Plan 1 bootstrap skeleton
+# Infrastructure services (postgres, blob-storage, blob-storage-init) run by default.
+# api and migrate are behind the "app" profile and are truthful placeholders
+# until their respective plans wire them into real binaries.
+#   docker compose up                     # start infrastructure only
+#   docker compose --profile app up       # include api + migrate when ready
+#   docker compose config                 # validate / inspect merged config
+
+networks:
+  vfs-net:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres_data:
+    driver: local
+  seaweedfs_data:
+    driver: local
+
+services:
+  # ── postgres:18.4-alpine ───────────────────────────────────────────────
+  # All traffic stays on the internal bridge by default. No host ports are
+  # published because vfs-net is internal and the static dev credentials
+  # (POSTGRES_USER/PASSWORD) should never be accessible outside the bridge.
+  # For local dev access (psql, pgAdmin), create a compose.override.yaml:
+  #   services:
+  #     postgres:
+  #       ports:
+  #         - "127.0.0.1:5432:5432"
+  postgres:
+    image: postgres:18.4-alpine@sha256:96d56f7f57c6aacd1fcb908bc83b345ec5f83231ee486dd66a1baadce274db88
+    container_name: vfs-postgres
+    hostname: postgres
+    user: "999:999"
+    environment:
+      POSTGRES_USER: vfs
+      POSTGRES_PASSWORD: vfs-dev-password
+      POSTGRES_DB: vfs
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    networks:
+      - vfs-net
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U $${POSTGRES_USER:-vfs} -d $${POSTGRES_DB:-vfs}",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETGID
+      - SETUID
+    labels:
+      plan: plan-1-bootstrap
+      service: postgres
+
+  # ── blob-storage (SeaweedFS S3-compatible) ─────────────────────────────
+  # MinIO was avoided. As of 2026-06-09, MinIO's Docker distribution and
+  # licensing are problematic for greenfield projects. SeaweedFS 4.29 provides
+  # a safe S3-compatible local runtime with a single-binary `server -s3` mode.
+  # No host port published by default — S3 traffic stays inside vfs-net.
+  # For local dev access (awscli, s3 browser), create a compose.override.yaml:
+  #   services:
+  #     blob-storage:
+  #       ports:
+  #         - "127.0.0.1:8333:8333"
+  #
+  # Runs as root by necessity: the named volume is mounted with root ownership,
+  # and SeaweedFS initialises its own directory tree under /data on first start
+  # (e.g. /data/m9333 for the master). Running as non-root would require an
+  # init container to chown the volume before startup.
+  #
+  # cap_drop: [ALL] was removed because SeaweedFS internally orchestrates
+  # master, volume, filer, and S3 services within a single process tree that
+  # uses su-exec and gRPC unix sockets; dropping ALL capabilities destabilises
+  # this intra-process coordination. no-new-privileges:true is kept as the
+  # practical hardening baseline for this dev bootstrap.
+  blob-storage:
+    image: chrislusf/seaweedfs:4.29@sha256:d47c7ee99fcb951351d7194915f4e3a5ea604a8e8871183d713907dec4fb9bf5
+    container_name: vfs-blob-storage
+    hostname: blob-storage
+    command:
+      - server
+      - -s3
+      - -s3.port=8333
+      - -s3.config=/etc/seaweedfs/s3.json
+      - -dir=/data
+      - -master.port=9333
+      - -volume.port=8080
+      - -filer.port=8888
+      - -ip.bind=0.0.0.0
+    volumes:
+      - seaweedfs_data:/data
+      - ./s3-config.json:/etc/seaweedfs/s3.json:ro
+    networks:
+      - vfs-net
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 8333 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.0"
+    security_opt:
+      - no-new-privileges:true
+    labels:
+      plan: plan-1-bootstrap
+      service: blob-storage
+
+  # ── blob-storage-init ──────────────────────────────────────────────────
+  # One-shot container that creates the S3 bucket after blob-storage is healthy.
+  # Retries s3 mb up to 6 times (2s apart) because SeaweedFS S3 can return
+  # InternalError during warm-up. If all retries fail, falls back to head-bucket:
+  # bucket already exists → exit 0 (idempotent); truly unreachable → exit 1.
+  # Image ENTRYPOINT is ["aws"], so we override to "sh -c".
+  blob-storage-init:
+    image: amazon/aws-cli:2.27.5@sha256:28f8999224123563bed07ca70210f16264209562efcdc45ddca59558f6765d86
+    container_name: vfs-blob-storage-init
+    hostname: blob-storage-init
+    entrypoint:
+      - sh
+      - -c
+    command:
+      - for i in 1 2 3 4 5 6; do aws --endpoint-url http://blob-storage:8333 s3 mb s3://vfs-blobs && exit 0; sleep 2; done; aws --endpoint-url http://blob-storage:8333 s3api head-bucket --bucket vfs-blobs >/dev/null 2>&1 && exit 0; echo "bucket init failed" >&2; exit 1
+    environment:
+      AWS_ACCESS_KEY_ID: fake-admin-key
+      AWS_SECRET_ACCESS_KEY: fake-admin-secret
+      AWS_DEFAULT_REGION: us-east-1
+    networks:
+      - vfs-net
+    depends_on:
+      blob-storage:
+        condition: service_healthy
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    labels:
+      plan: plan-1-bootstrap
+      service: blob-storage-init
+
+  # ── api (placeholder — profile: app) ───────────────────────────────────
+  # Builds from Dockerfile target "api". Will run once cmd/api contains real
+  # HTTP handler logic. Until then, this service stays behind the "app" profile.
+  # Environment variables match the agreed bootstrap naming contract.
+  api:
+    build:
+      context: .
+      target: api
+    container_name: vfs-api
+    hostname: api
+    user: "65534:65534"
+    environment:
+      # Canonical env names from Plan 1 contract
+      HTTP_PORT: "8080"
+      POSTGRES_DSN: postgres://vfs:vfs-dev-password@postgres:5432/vfs?sslmode=disable
+      S3_ENDPOINT: http://blob-storage:8333
+      S3_ACCESS_KEY_ID: fake-api-key
+      S3_SECRET_ACCESS_KEY: fake-api-secret
+      S3_BUCKET: vfs-blobs
+      S3_REGION: us-east-1
+      S3_USE_PATH_STYLE: "true"
+    expose:
+      - "8080"
+    networks:
+      - vfs-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+    profiles:
+      - app
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.25"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64M
+    labels:
+      plan: plan-1-bootstrap
+      service: api
+
+  # ── migrate (placeholder — profile: app) ───────────────────────────────
+  # Builds from Dockerfile target "migrate". Runs goose migrations against
+  # postgres and exits. Until cmd/migrate is implemented, stays behind "app".
+  migrate:
+    build:
+      context: .
+      target: migrate
+    container_name: vfs-migrate
+    hostname: migrate
+    user: "65534:65534"
+    environment:
+      POSTGRES_DSN: postgres://vfs:vfs-dev-password@postgres:5432/vfs?sslmode=disable
+    networks:
+      - vfs-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+    profiles:
+      - app
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64M
+    labels:
+      plan: plan-1-bootstrap
+      service: migrate

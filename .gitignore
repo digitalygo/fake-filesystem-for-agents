@@ -1,0 +1,54 @@
+# Go build artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+bin/
+dist/
+
+# Go coverage
+*.coverprofile
+*.cov
+coverage/
+cover.out
+
+# Go workspace
+go.work
+go.work.sum
+
+# Vendor
+vendor/
+
+# Local volumes and runtime data
+data/
+volumes/
+tmp/
+*.pid
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.iml
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+logs/
+
+# Build cache
+.cache/
+
+# Traces status records (workspace-state snapshots)
+substrate/traces/status/

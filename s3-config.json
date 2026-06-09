@@ -1,0 +1,24 @@
+{
+  "identities": [
+    {
+      "name": "vfs-admin",
+      "credentials": [
+        {
+          "accessKey": "fake-admin-key",
+          "secretKey": "fake-admin-secret"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    },
+    {
+      "name": "vfs-api",
+      "credentials": [
+        {
+          "accessKey": "fake-api-key",
+          "secretKey": "fake-api-secret"
+        }
+      ],
+      "actions": ["Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

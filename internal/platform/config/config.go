@@ -1,0 +1,73 @@
+// Package config provides application configuration loaded from environment
+// variables. Plan 1 bootstrap: fails closed — no embedded secrets, full
+// env loading via FromEnv(), validation of all known required fields.
+// Frozen env names from the Plan 1 contract: HTTP_PORT, POSTGRES_DSN,
+// S3_ENDPOINT, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_BUCKET,
+// S3_REGION, S3_USE_PATH_STYLE.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// Config holds the application configuration. All fields are zero-valued
+// until populated by FromEnv() or an explicit loader.
+type Config struct {
+	HTTPPort       string
+	PostgresDSN    string
+	S3Endpoint     string
+	S3AccessKeyID  string
+	S3SecretKey    string
+	S3Bucket       string
+	S3Region       string
+	S3UsePathStyle bool
+}
+
+// New returns a zero-valued Config. Callers must populate fields via
+// FromEnv() or an equivalent loader before use. There are no embedded
+// defaults — a Config validated without loading will fail.
+func New() *Config {
+	return &Config{}
+}
+
+// FromEnv populates fields from environment variables using the frozen
+// Plan 1 env names. Returns the same Config for chaining.
+func (c *Config) FromEnv() *Config {
+	c.HTTPPort = os.Getenv("HTTP_PORT")
+	c.PostgresDSN = os.Getenv("POSTGRES_DSN")
+	c.S3Endpoint = os.Getenv("S3_ENDPOINT")
+	c.S3AccessKeyID = os.Getenv("S3_ACCESS_KEY_ID")
+	c.S3SecretKey = os.Getenv("S3_SECRET_ACCESS_KEY")
+	c.S3Bucket = os.Getenv("S3_BUCKET")
+	c.S3Region = os.Getenv("S3_REGION")
+	if v := strings.ToLower(os.Getenv("S3_USE_PATH_STYLE")); v == "true" || v == "1" {
+		c.S3UsePathStyle = true
+	}
+	return c
+}
+
+// Validate returns an error if any required field is missing or invalid.
+// All DB and S3 fields known to be required in Plan 1 are checked here
+// so future consumers cannot silently operate with missing configuration.
+func (c *Config) Validate() error {
+	var errs []error
+
+	empty := func(field, val string) {
+		if val == "" {
+			errs = append(errs, fmt.Errorf("missing required config: %s", field))
+		}
+	}
+
+	empty("HTTP_PORT", c.HTTPPort)
+	empty("POSTGRES_DSN", c.PostgresDSN)
+	empty("S3_ENDPOINT", c.S3Endpoint)
+	empty("S3_ACCESS_KEY_ID", c.S3AccessKeyID)
+	empty("S3_SECRET_ACCESS_KEY", c.S3SecretKey)
+	empty("S3_BUCKET", c.S3Bucket)
+	empty("S3_REGION", c.S3Region)
+
+	return errors.Join(errs...)
+}
