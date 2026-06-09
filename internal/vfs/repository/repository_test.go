@@ -2,34 +2,50 @@ package repository_test
 
 import (
 	"context"
-	"io"
 	"testing"
 
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/domain"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/repository"
 )
 
-// stubRepo implements repository.Repository with no-op methods.
 type stubRepo struct{}
 
 func (r *stubRepo) Create(_ context.Context, _ *repository.VFSNode) error { return nil }
 func (r *stubRepo) FindByPath(_ context.Context, _ string) (*repository.VFSNode, error) {
 	return nil, nil
 }
+func (r *stubRepo) Update(_ context.Context, _ *repository.VFSNode) error { return nil }
+func (r *stubRepo) Delete(_ context.Context, _ string) error              { return nil }
+func (r *stubRepo) MoveSubtree(_ context.Context, _, _ string) error      { return nil }
 func (r *stubRepo) ListChildren(_ context.Context, _ string) ([]*repository.VFSNode, error) {
 	return nil, nil
 }
-func (r *stubRepo) Delete(_ context.Context, _ string) error { return nil }
-func (r *stubRepo) Ping(_ context.Context) error             { return nil }
+func (r *stubRepo) ListDescendants(_ context.Context, _ string) ([]*repository.VFSNode, error) {
+	return nil, nil
+}
+func (r *stubRepo) HasAnyDescendant(_ context.Context, _ string) (bool, error) { return false, nil }
+func (r *stubRepo) Root(_ context.Context) (*repository.VFSNode, error)        { return nil, nil }
+func (r *stubRepo) CreateBlob(_ context.Context, _ *repository.BlobRecord) error {
+	return nil
+}
+func (r *stubRepo) FindBlob(_ context.Context, _ string) (*repository.BlobRecord, error) {
+	return nil, nil
+}
+func (r *stubRepo) DeleteBlob(_ context.Context, _ string) error { return nil }
+func (r *stubRepo) LockScope(_ context.Context, _ string) error  { return nil }
+func (r *stubRepo) Ping(_ context.Context) error                 { return nil }
+func (r *stubRepo) BeginTx(_ context.Context) (repository.Tx, error) {
+	return nil, nil
+}
 
 func TestVFSNode_FieldsExist(t *testing.T) {
 	t.Parallel()
 	n := repository.VFSNode{
-		ID:           1,
+		ID:           "abc",
 		AbsolutePath: "/home/test.txt",
 		Kind:         domain.KindFile,
 	}
-	if n.ID != 1 {
+	if n.ID != "abc" {
 		t.Error("ID field missing")
 	}
 	if n.AbsolutePath != "/home/test.txt" {
@@ -49,7 +65,7 @@ func TestRepository_SatisfiesInterface(t *testing.T) {
 func TestStubRepo_Create(t *testing.T) {
 	t.Parallel()
 	r := &stubRepo{}
-	node := &repository.VFSNode{AbsolutePath: "/test"}
+	node := &repository.VFSNode{AbsolutePath: "/test", Kind: domain.KindFile}
 	if err := r.Create(context.Background(), node); err != nil {
 		t.Errorf("Create failed: %v", err)
 	}
@@ -63,5 +79,20 @@ func TestStubRepo_Ping(t *testing.T) {
 	}
 }
 
-// Ensure stubRepo does not accidentally import non-stdlib packages.
-var _ io.ReadCloser // referenced to keep "io" import for verification
+func TestBlobRecord_FieldsExist(t *testing.T) {
+	t.Parallel()
+	b := repository.BlobRecord{
+		ID:         "abc",
+		StorageKey: "key123",
+		SizeBytes:  42,
+	}
+	if b.ID != "abc" {
+		t.Error("ID field missing")
+	}
+	if b.StorageKey != "key123" {
+		t.Error("StorageKey field missing")
+	}
+	if b.SizeBytes != 42 {
+		t.Error("SizeBytes field missing")
+	}
+}

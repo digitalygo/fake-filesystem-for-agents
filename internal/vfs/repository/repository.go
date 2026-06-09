@@ -1,5 +1,3 @@
-// Package repository defines the persistence contracts for virtual filesystem nodes.
-// Plan 1 bootstrap: interface and basic struct — real PostgreSQL implementation in later plans.
 package repository
 
 import (
@@ -9,14 +7,15 @@ import (
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/domain"
 )
 
-// VFSNode is a row in the virtual filesystem nodes table.
 type VFSNode struct {
-	ID           int64
+	ID           string
+	ParentID     *string
+	Name         string
 	AbsolutePath string
 	PathTree     string
 	Kind         domain.NodeKind
 	ContentText  string
-	BlobID       *int64
+	BlobID       *string
 	SizeBytes    int64
 	MIMEType     string
 	Checksum     string
@@ -24,20 +23,36 @@ type VFSNode struct {
 	UpdatedAt    time.Time
 }
 
-// Repository defines the persistence contract for VFS node storage.
+type BlobRecord struct {
+	ID         string
+	StorageKey string
+	SizeBytes  int64
+	MIMEType   string
+	Checksum   string
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
 type Repository interface {
-	// Create inserts a new node.
 	Create(ctx context.Context, node *VFSNode) error
-
-	// FindByPath looks up a node by its absolute path.
 	FindByPath(ctx context.Context, absolutePath string) (*VFSNode, error)
-
-	// ListChildren returns direct children of a directory node.
-	ListChildren(ctx context.Context, parentPath string) ([]*VFSNode, error)
-
-	// Delete removes a node and all its descendants.
+	Update(ctx context.Context, node *VFSNode) error
 	Delete(ctx context.Context, absolutePath string) error
-
-	// Ping verifies the database is reachable.
+	MoveSubtree(ctx context.Context, srcPath, dstPath string) error
+	ListChildren(ctx context.Context, parentPath string) ([]*VFSNode, error)
+	ListDescendants(ctx context.Context, rootPath string) ([]*VFSNode, error)
+	HasAnyDescendant(ctx context.Context, rootPath string) (bool, error)
+	Root(ctx context.Context) (*VFSNode, error)
+	CreateBlob(ctx context.Context, blob *BlobRecord) error
+	FindBlob(ctx context.Context, blobID string) (*BlobRecord, error)
+	DeleteBlob(ctx context.Context, blobID string) error
+	LockScope(ctx context.Context, absolutePath string) error
 	Ping(ctx context.Context) error
+	BeginTx(ctx context.Context) (Tx, error)
+}
+
+type Tx interface {
+	Repository
+	Commit(ctx context.Context) error
+	Rollback(ctx context.Context) error
 }
