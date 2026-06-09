@@ -185,3 +185,27 @@ func TestParent_Root(t *testing.T) {
 		t.Errorf("Parent('/') = %q, want '/'", got)
 	}
 }
+
+func TestBase_SimplePath(t *testing.T) {
+	t.Parallel()
+	got := path.Base("/home/user/file.txt")
+	if got != "file.txt" {
+		t.Errorf("Base('/home/user/file.txt') = %q, want 'file.txt'", got)
+	}
+}
+
+func TestBase_SingleSegment(t *testing.T) {
+	t.Parallel()
+	got := path.Base("/home")
+	if got != "home" {
+		t.Errorf("Base('/home') = %q, want 'home'", got)
+	}
+}
+
+func TestBase_Root(t *testing.T) {
+	t.Parallel()
+	got := path.Base("/")
+	if got != "" {
+		t.Errorf("Base('/') = %q, want ''", got)
+	}
+}

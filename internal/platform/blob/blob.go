@@ -1,23 +1,32 @@
 // Package blob defines the blob storage abstraction for binary payloads.
-// Plan 1 bootstrap: interface only — real S3/MinIO adapter added in later plans.
+// Plan 2: explicit temp upload → commit/abort lifecycle with content-addressed keys.
 package blob
 
 import (
 	"context"
+	"errors"
 	"io"
 )
 
-// Store is the interface for binary blob storage operations.
+var (
+	ErrNotFound        = errors.New("blob: object not found")
+	ErrInvalidArgument = errors.New("blob: invalid argument")
+)
+
 type Store interface {
-	// Put stores data and returns a storage key.
-	Put(ctx context.Context, data io.Reader, size int64) (key string, err error)
+	TempUpload(ctx context.Context, data io.Reader, size int64) (tempToken string, err error)
 
-	// Get retrieves data for the given storage key.
-	Get(ctx context.Context, key string) (io.ReadCloser, error)
+	CommitTemp(ctx context.Context, tempToken string) (key string, err error)
 
-	// Delete removes the blob identified by key.
+	AbortTemp(ctx context.Context, tempToken string) error
+
+	Open(ctx context.Context, key string) (io.ReadCloser, error)
+
 	Delete(ctx context.Context, key string) error
 
-	// Ping verifies the store is reachable.
 	Ping(ctx context.Context) error
+
+	Put(ctx context.Context, data io.Reader, size int64) (key string, err error)
+
+	Get(ctx context.Context, key string) (io.ReadCloser, error)
 }

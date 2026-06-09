@@ -1,13 +1,13 @@
-// Package db provides the database connection and pool management.
-// Plan 1 bootstrap: connection config only — real pgx pool added in later plans.
 package db
 
 import (
+	"context"
 	"fmt"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Config holds database connection parameters.
 type Config struct {
 	DSN             string
 	MaxOpenConns    int
@@ -15,7 +15,10 @@ type Config struct {
 	ConnMaxLifetime time.Duration
 }
 
-// DefaultConfig returns a Config with safe defaults.
+type Pool struct {
+	*pgxpool.Pool
+}
+
 func DefaultConfig(dsn string) *Config {
 	return &Config{
 		DSN:             dsn,
@@ -25,7 +28,6 @@ func DefaultConfig(dsn string) *Config {
 	}
 }
 
-// Validate returns an error if the configuration is invalid.
 func (c *Config) Validate() error {
 	if c.DSN == "" {
 		return fmt.Errorf("db: DSN must not be empty")
@@ -37,4 +39,34 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("db: MaxIdleConns must be >= 0, got %d", c.MaxIdleConns)
 	}
 	return nil
+}
+
+func Connect(ctx context.Context, cfg *Config) (*Pool, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return connectPool(ctx, cfg)
+}
+
+func connectPool(ctx context.Context, cfg *Config) (*Pool, error) {
+	poolCfg, err := pgxpool.ParseConfig(cfg.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("db: parse config: %w", err)
+	}
+
+	poolCfg.MaxConns = int32(cfg.MaxOpenConns)
+	poolCfg.MinConns = int32(cfg.MaxIdleConns)
+	poolCfg.MaxConnLifetime = cfg.ConnMaxLifetime
+
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		return nil, fmt.Errorf("db: connect: %w", err)
+	}
+
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("db: ping: %w", err)
+	}
+
+	return &Pool{Pool: pool}, nil
 }
