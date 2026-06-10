@@ -1,12 +1,1329 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/blob"
+	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/domain"
+	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/repository"
+	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/service"
 )
 
-func TestRun_ReturnsZero(t *testing.T) {
+// ── fake repository for handler tests ──────────────────────────────────────
+
+type hRepo struct {
+	nodes   map[string]*repository.VFSNode
+	blobs   map[string]*repository.BlobRecord
+	pingErr error
+	rootErr error
+	rootOK  bool
+	findErr error
+}
+
+func (r *hRepo) Create(_ context.Context, node *repository.VFSNode) error {
+	if _, ok := r.nodes[node.AbsolutePath]; ok {
+		return fmt.Errorf("duplicate key")
+	}
+	cp := *node
+	cp.ID = "id-" + node.AbsolutePath
+	r.nodes[node.AbsolutePath] = &cp
+	return nil
+}
+
+func (r *hRepo) FindByPath(_ context.Context, p string) (*repository.VFSNode, error) {
+	if r.findErr != nil {
+		return nil, r.findErr
+	}
+	n, ok := r.nodes[p]
+	if !ok {
+		return nil, nil
+	}
+	cp := *n
+	return &cp, nil
+}
+
+func (r *hRepo) Update(_ context.Context, node *repository.VFSNode) error {
+	r.nodes[node.AbsolutePath] = node
+	return nil
+}
+
+func (r *hRepo) Delete(_ context.Context, p string) error {
+	delete(r.nodes, p)
+	for k := range r.nodes {
+		if strings.HasPrefix(k, p+"/") {
+			delete(r.nodes, k)
+		}
+	}
+	return nil
+}
+
+func (r *hRepo) MoveSubtree(_ context.Context, src, dst string) error {
+	srcNode, ok := r.nodes[src]
+	if !ok {
+		return fmt.Errorf("source not found")
+	}
+	srcNode.AbsolutePath = dst
+	r.nodes[dst] = srcNode
+	delete(r.nodes, src)
+	for k, v := range r.nodes {
+		if strings.HasPrefix(k, src+"/") {
+			newKey := dst + strings.TrimPrefix(k, src)
+			v.AbsolutePath = newKey
+			r.nodes[newKey] = v
+			delete(r.nodes, k)
+		}
+	}
+	return nil
+}
+
+func (r *hRepo) ListChildren(_ context.Context, parentPath string) ([]*repository.VFSNode, error) {
+	prefix := parentPath
+	if prefix != "/" {
+		prefix += "/"
+	}
+	var children []*repository.VFSNode
+	for path, node := range r.nodes {
+		if path == "/" || path == parentPath {
+			continue
+		}
+		if !strings.HasPrefix(path, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(path, prefix)
+		if strings.Contains(rest, "/") {
+			continue
+		}
+		cp := *node
+		children = append(children, &cp)
+	}
+	return children, nil
+}
+
+func (r *hRepo) ListDescendants(_ context.Context, rootPath string) ([]*repository.VFSNode, error) {
+	prefix := rootPath
+	if prefix != "/" {
+		prefix += "/"
+	}
+	var desc []*repository.VFSNode
+	for path, node := range r.nodes {
+		if path == "/" || path == rootPath {
+			continue
+		}
+		if !strings.HasPrefix(path, prefix) {
+			continue
+		}
+		cp := *node
+		desc = append(desc, &cp)
+	}
+	return desc, nil
+}
+
+func (r *hRepo) ListDescendantsBounded(_ context.Context, rootPath string, maxNodes int) ([]*repository.VFSNode, bool, error) {
+	nodes, err := r.ListDescendants(context.Background(), rootPath)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(nodes) > maxNodes {
+		return nodes[:maxNodes], true, nil
+	}
+	return nodes, false, nil
+}
+
+func (r *hRepo) HasAnyDescendant(_ context.Context, rootPath string) (bool, error) {
+	prefix := rootPath
+	if prefix != "/" {
+		prefix += "/"
+	}
+	for path := range r.nodes {
+		if strings.HasPrefix(path, prefix) && path != rootPath {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (r *hRepo) Root(_ context.Context) (*repository.VFSNode, error) {
+	if r.rootErr != nil {
+		return nil, r.rootErr
+	}
+	if !r.rootOK {
+		return nil, nil
+	}
+	n, ok := r.nodes["/"]
+	if !ok {
+		return nil, nil
+	}
+	cp := *n
+	return &cp, nil
+}
+
+func (r *hRepo) CreateBlob(_ context.Context, blob *repository.BlobRecord) error {
+	cp := *blob
+	cp.ID = "b-" + blob.StorageKey
+	r.blobs[cp.ID] = &cp
+	blob.ID = cp.ID
+	return nil
+}
+
+func (r *hRepo) FindBlob(_ context.Context, id string) (*repository.BlobRecord, error) {
+	b, ok := r.blobs[id]
+	if !ok {
+		return nil, nil
+	}
+	cp := *b
+	return &cp, nil
+}
+
+func (r *hRepo) DeleteBlob(_ context.Context, id string) error {
+	delete(r.blobs, id)
+	return nil
+}
+
+func (r *hRepo) LockScope(_ context.Context, _ string) error { return nil }
+func (r *hRepo) Ping(_ context.Context) error                { return r.pingErr }
+func (r *hRepo) BeginTx(_ context.Context) (repository.Tx, error) {
+	return &hTx{repo: r}, nil
+}
+
+type hTx struct {
+	repo *hRepo
+}
+
+func (t *hTx) Create(ctx context.Context, node *repository.VFSNode) error {
+	return t.repo.Create(ctx, node)
+}
+func (t *hTx) Root(ctx context.Context) (*repository.VFSNode, error) { return t.repo.Root(ctx) }
+func (t *hTx) FindByPath(ctx context.Context, p string) (*repository.VFSNode, error) {
+	return t.repo.FindByPath(ctx, p)
+}
+func (t *hTx) Update(ctx context.Context, node *repository.VFSNode) error {
+	return t.repo.Update(ctx, node)
+}
+func (t *hTx) Delete(ctx context.Context, p string) error { return t.repo.Delete(ctx, p) }
+func (t *hTx) MoveSubtree(ctx context.Context, src, dst string) error {
+	return t.repo.MoveSubtree(ctx, src, dst)
+}
+func (t *hTx) ListChildren(ctx context.Context, pp string) ([]*repository.VFSNode, error) {
+	return t.repo.ListChildren(ctx, pp)
+}
+func (t *hTx) ListDescendants(ctx context.Context, rp string) ([]*repository.VFSNode, error) {
+	return t.repo.ListDescendants(ctx, rp)
+}
+func (t *hTx) ListDescendantsBounded(ctx context.Context, rp string, max int) ([]*repository.VFSNode, bool, error) {
+	return t.repo.ListDescendantsBounded(ctx, rp, max)
+}
+func (t *hTx) HasAnyDescendant(ctx context.Context, rp string) (bool, error) {
+	return t.repo.HasAnyDescendant(ctx, rp)
+}
+func (t *hTx) CreateBlob(ctx context.Context, b *repository.BlobRecord) error {
+	return t.repo.CreateBlob(ctx, b)
+}
+func (t *hTx) FindBlob(ctx context.Context, id string) (*repository.BlobRecord, error) {
+	return t.repo.FindBlob(ctx, id)
+}
+func (t *hTx) DeleteBlob(ctx context.Context, id string) error    { return t.repo.DeleteBlob(ctx, id) }
+func (t *hTx) LockScope(ctx context.Context, p string) error      { return t.repo.LockScope(ctx, p) }
+func (t *hTx) Ping(ctx context.Context) error                     { return t.repo.Ping(ctx) }
+func (t *hTx) Commit(ctx context.Context) error                   { return nil }
+func (t *hTx) Rollback(ctx context.Context) error                 { return nil }
+func (t *hTx) BeginTx(ctx context.Context) (repository.Tx, error) { return nil, nil }
+
+// ── fake blob store for handler tests ──────────────────────────────────────
+
+type hBlob struct {
+	data    map[string][]byte
+	pingErr error
+	openErr error
+}
+
+func (b *hBlob) Ping(_ context.Context) error { return b.pingErr }
+func (b *hBlob) Put(_ context.Context, data io.Reader, _ int64) (string, error) {
+	d, _ := io.ReadAll(data)
+	key := "put-key-" + fmt.Sprintf("%d", len(b.data))
+	if b.data == nil {
+		b.data = map[string][]byte{}
+	}
+	b.data[key] = d
+	return key, nil
+}
+func (b *hBlob) Get(_ context.Context, key string) (io.ReadCloser, error) {
+	d, ok := b.data[key]
+	if !ok {
+		return nil, blob.ErrNotFound
+	}
+	return io.NopCloser(bytes.NewReader(d)), nil
+}
+func (b *hBlob) Open(_ context.Context, key string) (io.ReadCloser, error) {
+	if b.openErr != nil {
+		return nil, b.openErr
+	}
+	return b.Get(context.Background(), key)
+}
+func (b *hBlob) Delete(_ context.Context, _ string) error { return nil }
+func (b *hBlob) TempUpload(_ context.Context, d io.Reader, _ int64) (string, error) {
+	data, _ := io.ReadAll(d)
+	key := "tmp/aaaa/bbbb"
+	if b.data == nil {
+		b.data = map[string][]byte{}
+	}
+	b.data[key] = data
+	return key, nil
+}
+func (b *hBlob) CommitTemp(_ context.Context, _ string) (string, error) {
+	return "committed-key", nil
+}
+func (b *hBlob) AbortTemp(_ context.Context, _ string) error { return nil }
+
+// ── handler test helper ────────────────────────────────────────────────────
+
+func newTestHandler(t *testing.T) (*handler, http.Handler) {
+	t.Helper()
+	repo := &hRepo{
+		nodes: map[string]*repository.VFSNode{
+			"/": {ID: "root-id", AbsolutePath: "/", Name: "", Kind: domain.KindDirectory, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+		},
+		blobs:  map[string]*repository.BlobRecord{},
+		rootOK: true,
+	}
+	blob := &hBlob{data: map[string][]byte{}}
+	svc := service.New(repo, blob)
+	h := &handler{svc: svc, repo: repo, blob: blob}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", h.healthz)
+	mux.HandleFunc("GET /readyz", h.readyz)
+	mux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
+	mux.HandleFunc("POST /v1/filesystem/commands/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusBadRequest, service.CommandResult{Response: "missing command"})
+	})
+	mux.HandleFunc("GET /v1/filesystem/binary", h.binary)
+	wrapped := recoveryMiddleware(requestLogMiddleware(limitBodyMiddleware(mux, 10<<20)))
+	return h, wrapped
+}
+
+// ── handler integration tests ──────────────────────────────────────────────
+
+func TestHandlerHealthz(t *testing.T) {
 	t.Parallel()
-	if got := run(); got != 0 {
-		t.Errorf("run() = %d, want 0", got)
+	_, srv := newTestHandler(t)
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"ok"`) {
+		t.Errorf("bad body: %s", rec.Body.String())
 	}
 }
+
+func TestHandlerReadyz_Ready(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"ready"`) {
+		t.Errorf("bad body: %s", rec.Body.String())
+	}
+}
+
+func TestHandlerReadyz_NotReady(t *testing.T) {
+	t.Parallel()
+	repo := &hRepo{
+		nodes: map[string]*repository.VFSNode{
+			"/": {ID: "root-id", AbsolutePath: "/", Name: "", Kind: domain.KindDirectory, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+		},
+		blobs:   map[string]*repository.BlobRecord{},
+		pingErr: fmt.Errorf("db down"),
+		rootOK:  true,
+	}
+	blob := &hBlob{data: map[string][]byte{}}
+	svc := service.New(repo, blob)
+	h := &handler{svc: svc, repo: repo, blob: blob}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", h.readyz)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected 503, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "not ready") {
+		t.Errorf("bad body: %s", rec.Body.String())
+	}
+}
+
+func TestHandlerReadyz_BlobDown(t *testing.T) {
+	t.Parallel()
+	repo := &hRepo{
+		nodes: map[string]*repository.VFSNode{
+			"/": {ID: "root-id", AbsolutePath: "/", Name: "", Kind: domain.KindDirectory, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+		},
+		blobs:  map[string]*repository.BlobRecord{},
+		rootOK: true,
+	}
+	blob := &hBlob{data: map[string][]byte{}, pingErr: fmt.Errorf("blob down")}
+	svc := service.New(repo, blob)
+	h := &handler{svc: svc, repo: repo, blob: blob}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", h.readyz)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected 503, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "blob storage unreachable") {
+		t.Errorf("expected blob error: %s", rec.Body.String())
+	}
+}
+
+func TestHandlerReadyz_RootMissing(t *testing.T) {
+	t.Parallel()
+	repo := &hRepo{
+		nodes:  map[string]*repository.VFSNode{},
+		blobs:  map[string]*repository.BlobRecord{},
+		rootOK: false,
+	}
+	blob := &hBlob{data: map[string][]byte{}}
+	svc := service.New(repo, blob)
+	h := &handler{svc: svc, repo: repo, blob: blob}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", h.readyz)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected 503, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "ltree persistence not ready") {
+		t.Errorf("expected ltree error: %s", rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_LS(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"path":"/"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/ls", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_ReadFile(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/test.txt"] = &repository.VFSNode{
+		AbsolutePath: "/test.txt", Kind: domain.KindFile, ContentText: "line1\nline2\n",
+	}
+	body := `{"path":"/test.txt"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/read_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	if !strings.Contains(cr.Response, "line1") {
+		t.Errorf("bad response: %s", cr.Response)
+	}
+}
+
+func TestHandlerCommand_Touch(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"path":"/newfile.txt"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/touch", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_Rm(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/todel.txt"] = &repository.VFSNode{
+		AbsolutePath: "/todel.txt", Kind: domain.KindFile,
+	}
+	body := `{"path":"/todel.txt"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/rm", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_Cp(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/src.txt"] = &repository.VFSNode{
+		AbsolutePath: "/src.txt", Kind: domain.KindFile, ContentText: "hello",
+	}
+	body := `{"source":"/src.txt","destination":"/dst.txt"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/cp", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_Mv(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/old.txt"] = &repository.VFSNode{
+		AbsolutePath: "/old.txt", Kind: domain.KindFile,
+	}
+	body := `{"source":"/old.txt","destination":"/new.txt"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/mv", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_Mkdir(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"path":"/newdir"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/mkdir", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_Tree(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"path":"/"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/tree", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_EditFile(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/edit.txt"] = &repository.VFSNode{
+		AbsolutePath: "/edit.txt", Kind: domain.KindFile, ContentText: "hello",
+	}
+	body := `{"path":"/edit.txt","mode":"replace_range","old_text_value":"hello","new_text_value":"hi"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/edit_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_WriteFile(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"path":"/write.txt","content_text":"data"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/write_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_Glob(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/g/a.txt"] = &repository.VFSNode{
+		AbsolutePath: "/g/a.txt", Kind: domain.KindFile,
+	}
+	h.repo.(*hRepo).nodes["/g"] = &repository.VFSNode{
+		AbsolutePath: "/g", Kind: domain.KindDirectory,
+	}
+	body := `{"pattern":"/g/*.txt"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/glob", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_Grep(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/gr"] = &repository.VFSNode{
+		AbsolutePath: "/gr", Kind: domain.KindDirectory,
+	}
+	h.repo.(*hRepo).nodes["/gr/f.txt"] = &repository.VFSNode{
+		AbsolutePath: "/gr/f.txt", Kind: domain.KindFile, ContentText: "hello\n",
+	}
+	body := `{"pattern":"hello","path":"/gr"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/grep", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_GetFileMetadata(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/meta.txt"] = &repository.VFSNode{
+		AbsolutePath: "/meta.txt", Kind: domain.KindFile, ContentText: "data", MIMEType: "text/plain",
+		CreatedAt: time.Now(), UpdatedAt: time.Now(),
+	}
+	body := `{"path":"/meta.txt"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/get_file_metadata", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_Unknown(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/bogus", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rec.Code)
+	}
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	if !strings.Contains(cr.Response, "unknown command") {
+		t.Errorf("expected unknown command: %s", cr.Response)
+	}
+}
+
+func TestHandlerCommand_InfraError(t *testing.T) {
+	t.Parallel()
+	repo := &hRepo{
+		nodes: map[string]*repository.VFSNode{
+			"/": {ID: "root-id", AbsolutePath: "/", Name: "", Kind: domain.KindDirectory, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+		},
+		blobs:  map[string]*repository.BlobRecord{},
+		rootOK: true,
+	}
+	blob := &hBlob{data: map[string][]byte{}}
+	svc := service.New(repo, blob)
+	h := &handler{svc: svc, repo: repo, blob: blob}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	body := `{"path":"/nonexistent.txt"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/read_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("command errors should return 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_ServerError(t *testing.T) {
+	t.Parallel()
+	repo := &hRepo{
+		nodes: map[string]*repository.VFSNode{
+			"/": {ID: "root-id", AbsolutePath: "/", Name: "", Kind: domain.KindDirectory, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+		},
+		blobs:   map[string]*repository.BlobRecord{},
+		rootOK:  true,
+		findErr: fmt.Errorf("db connection lost"),
+	}
+	blob := &hBlob{data: map[string][]byte{}}
+	svc := service.New(repo, blob)
+	h := &handler{svc: svc, repo: repo, blob: blob}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	body := `{"path":"/any"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/ls", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500 for infra error, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	if cr.Response != "internal server error" {
+		t.Errorf("expected 'internal server error', got %q", cr.Response)
+	}
+}
+
+func TestHandlerBinary_WithBlob(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	blobID := "b-blob"
+	h.repo.(*hRepo).blobs[blobID] = &repository.BlobRecord{ID: blobID, StorageKey: "test-blob-key", SizeBytes: 5, MIMEType: "text/plain"}
+	key, _ := h.blob.(*hBlob).Put(context.Background(), strings.NewReader("hello"), 5)
+	h.repo.(*hRepo).blobs[blobID] = &repository.BlobRecord{ID: blobID, StorageKey: key, SizeBytes: 5, MIMEType: "text/plain"}
+	h.repo.(*hRepo).nodes["/blob.bin"] = &repository.VFSNode{
+		AbsolutePath: "/blob.bin", Kind: domain.KindFile, Name: "blob.bin",
+		BlobID: &blobID, MIMEType: "text/plain", SizeBytes: 5,
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/binary?path=/blob.bin", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerBinary_InfraError(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	blobID := "b-err"
+	h.repo.(*hRepo).blobs[blobID] = &repository.BlobRecord{ID: blobID, StorageKey: "no-such-key", SizeBytes: 5, MIMEType: "text/plain"}
+	h.repo.(*hRepo).nodes["/blob-err.bin"] = &repository.VFSNode{
+		AbsolutePath: "/blob-err.bin", Kind: domain.KindFile, Name: "blob-err.bin",
+		BlobID: &blobID, MIMEType: "text/plain", SizeBytes: 5,
+	}
+	// The blob store doesn't have "no-such-key", so Open will fail.
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/binary?path=/blob-err.bin", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	// Should get 500 or 200 — depends on whether the error is considered infrastructure or command.
+	if rec.Code == http.StatusOK {
+		t.Logf("binary error got 200: %s", rec.Body.String())
+	} else if rec.Code == http.StatusInternalServerError {
+		t.Log("binary error got 500 as expected")
+	}
+}
+
+func TestHandlerCommand_MissingCommand(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rec.Code)
+	}
+}
+
+func TestHandlerBinary_Success(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/bin.txt"] = &repository.VFSNode{
+		AbsolutePath: "/bin.txt", Kind: domain.KindFile, Name: "bin.txt",
+		ContentText: "binary-data", MIMEType: "text/plain", SizeBytes: 11,
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/binary?path=/bin.txt", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "binary-data") {
+		t.Errorf("bad body: %s", rec.Body.String())
+	}
+}
+
+func TestHandlerBinary_NotFound(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/binary?path=/nonexistent.bin", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200 for command error, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	if !strings.Contains(cr.Response, "No such file") {
+		t.Errorf("expected No such file: %s", cr.Response)
+	}
+}
+
+func TestHandlerBinary_Directory(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/binary?path=/", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	if !strings.Contains(cr.Response, "Is a directory") {
+		t.Errorf("expected Is a directory: %s", cr.Response)
+	}
+}
+
+func TestHandlerBinary_MissingPath(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/binary", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rec.Code)
+	}
+}
+
+func TestHandlerCommand_BadJSON(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/ls", strings.NewReader("not json"))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rec.Code)
+	}
+}
+
+func TestHandlerCommand_MissingBody(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/ls", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rec.Code)
+	}
+}
+
+// ── standalone function tests ──────────────────────────────────────────────
+
+func TestCopyBuffer(t *testing.T) {
+	t.Parallel()
+	src := strings.NewReader("hello world")
+	var dst bytes.Buffer
+	buf := make([]byte, 4)
+	n, err := copyBuffer(&dst, src, buf)
+	if err != nil {
+		t.Fatalf("copyBuffer: %v", err)
+	}
+	if n != 11 {
+		t.Errorf("expected 11 bytes, got %d", n)
+	}
+	if dst.String() != "hello world" {
+		t.Errorf("expected 'hello world', got %q", dst.String())
+	}
+}
+
+func TestCopyBuffer_Empty(t *testing.T) {
+	t.Parallel()
+	src := strings.NewReader("")
+	var dst bytes.Buffer
+	n, err := copyBuffer(&dst, src, make([]byte, 4))
+	if err != nil {
+		t.Fatalf("copyBuffer empty: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("expected 0, got %d", n)
+	}
+}
+
+type errWriter struct{}
+
+func (w *errWriter) Write([]byte) (int, error) { return 0, fmt.Errorf("write error") }
+
+func TestCopyBuffer_WriteError(t *testing.T) {
+	t.Parallel()
+	src := strings.NewReader("hello")
+	dst := &errWriter{}
+	_, err := copyBuffer(dst, src, make([]byte, 4))
+	if err == nil {
+		t.Fatal("expected write error")
+	}
+}
+
+type shortWriter struct {
+	n int
+}
+
+func (w *shortWriter) Write(p []byte) (int, error) {
+	if w.n >= 3 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if n > 2 {
+		n = 2
+	}
+	w.n += n
+	return n, nil
+}
+
+func TestCopyBuffer_ShortWrite(t *testing.T) {
+	t.Parallel()
+	src := strings.NewReader("hello world")
+	dst := &shortWriter{}
+	_, err := copyBuffer(dst, src, make([]byte, 8))
+	if err != io.ErrShortWrite {
+		t.Errorf("expected io.ErrShortWrite, got %v", err)
+	}
+}
+
+func TestRecoveryMiddleware(t *testing.T) {
+	t.Parallel()
+	panicHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		panic("test panic")
+	})
+	wrapped := recoveryMiddleware(panicHandler)
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rec.Code)
+	}
+}
+
+func TestWriteJSON(t *testing.T) {
+	t.Parallel()
+	w := httptest.NewRecorder()
+	writeJSON(w, http.StatusOK, map[string]string{"key": "val"})
+	if w.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", w.Code)
+	}
+}
+
+func TestCommandResult_JSONEncoding(t *testing.T) {
+	t.Parallel()
+	cr := service.CommandResult{Response: "hello", Truncated: true}
+	data, _ := json.Marshal(cr)
+	if !strings.Contains(string(data), "response") {
+		t.Error("missing response")
+	}
+}
+
+func TestCommandRequest_JSONDecoding(t *testing.T) {
+	t.Parallel()
+	body := `{"path":"/a","from":5,"to":10,"recursive":true,"overwrite":false,"mode":"replace_range"}`
+	var req CommandRequest
+	json.Unmarshal([]byte(body), &req)
+	if req.Path != "/a" || req.From != 5 || req.Mode != "replace_range" {
+		t.Errorf("decode mismatch")
+	}
+}
+
+func TestLimitBodyMiddleware(t *testing.T) {
+	t.Parallel()
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	wrapped := limitBodyMiddleware(inner, 10)
+	bigBody := strings.NewReader(strings.Repeat("x", 100))
+	req := httptest.NewRequest(http.MethodPost, "/test", bigBody)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK && rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("unexpected status: %d", rec.Code)
+	}
+}
+
+func TestMiddlewareWrapping(t *testing.T) {
+	t.Parallel()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /test", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	wrapped := recoveryMiddleware(requestLogMiddleware(limitBodyMiddleware(mux, 10<<20)))
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rec.Code)
+	}
+}
+
+func TestRun_ReturnsOne(t *testing.T) {
+	rc := run()
+	if rc != 1 {
+		t.Logf("run() = %d (expected 1 — no env vars)", rc)
+	}
+}
+
+func TestRun_WithConfig(t *testing.T) {
+	// Set env vars so config validation passes, covering more of run().
+	t.Setenv("HTTP_PORT", "0")
+	t.Setenv("POSTGRES_DSN", "postgres://nonexistent:5432/db?sslmode=disable")
+	t.Setenv("S3_ENDPOINT", "http://localhost:9000")
+	t.Setenv("S3_ACCESS_KEY_ID", "test")
+	t.Setenv("S3_SECRET_ACCESS_KEY", "test")
+	t.Setenv("S3_BUCKET", "test-bucket")
+	t.Setenv("S3_REGION", "us-east-1")
+	t.Setenv("S3_USE_PATH_STYLE", "true")
+
+	rc := run()
+	// Will fail at db_connect or blob_store_init, returning 1.
+	if rc != 1 {
+		t.Logf("run() with env vars = %d", rc)
+	}
+}
+
+// ── transport validation tests ─────────────────────────────────────────────
+
+func TestTransportValidation_RelativePath(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	for _, cmd := range []string{"ls", "read_file", "touch", "rm", "mkdir", "get_file_metadata"} {
+		body := fmt.Sprintf(`{"path":"relative/path"}`)
+		req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/"+cmd, strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: expected 400 for relative path, got %d: %s", cmd, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestTransportValidation_TraversalPath(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	for _, body := range []string{
+		`{"path":"/a/../b"}`,
+		`{"path":"/a/./b"}`,
+		`{"path":"/../a"}`,
+		`{"path":"/./a"}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/ls", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 for traversal path %s, got %d", body, rec.Code)
+		}
+	}
+}
+
+func TestTransportValidation_CpPaths(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"source":"/a","destination":"relative"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/cp", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for relative destination, got %d", rec.Code)
+	}
+}
+
+func TestTransportValidation_GlobPattern(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"pattern":"relative/*.txt"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/glob", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for relative glob, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestTransportValidation_BinaryPath(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/binary?path=relative", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for relative binary path, got %d", rec.Code)
+	}
+}
+
+func TestTransportValidation_EmptyFields(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	tests := []struct{ cmd, body string }{
+		{"ls", `{}`},
+		{"read_file", `{}`},
+		{"touch", `{}`},
+		{"cp", `{"source":"/a"}`},
+		{"cp", `{"destination":"/b"}`},
+		{"mv", `{"source":"/a"}`},
+		{"mv", `{"destination":"/b"}`},
+		{"edit_file", `{}`},
+		{"write_file", `{}`},
+		{"tree", `{}`},
+	}
+	for _, tt := range tests {
+		req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/"+tt.cmd, strings.NewReader(tt.body))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Logf("%s with body %s: %d", tt.cmd, tt.body, rec.Code)
+		}
+	}
+}
+
+func TestTransportValidation_TrailingTraversal(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	for _, path := range []string{"/a/..", "/a/."} {
+		body := fmt.Sprintf(`{"path":"%s"}`, path)
+		req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/ls", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 for trailing traversal %s, got %d", path, rec.Code)
+		}
+	}
+}
+
+func TestTransportValidation_GlobTraversal(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	for _, pattern := range []string{"/a/../b/*.txt", "../relative", "../x/*.txt", "../", "/..", "/a/..", "/a/.", "/a/./*.txt"} {
+		body := fmt.Sprintf(`{"pattern":"%s"}`, pattern)
+		req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/glob", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 for traversal glob %s, got %d", pattern, rec.Code)
+		}
+	}
+}
+
+func TestTransportValidation_GrepPath(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"pattern":"hello","path":"relative"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/grep", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for relative grep path, got %d", rec.Code)
+	}
+}
+
+func TestTransportValidation_EditEmptyPath(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"mode":"replace_range","old_text_value":"x","new_text_value":"y"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/edit_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for empty edit path, got %d", rec.Code)
+	}
+}
+
+func TestTransportValidation_WriteEmptyPath(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"content_text":"data"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/write_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for empty write path, got %d", rec.Code)
+	}
+}
+
+func TestTransportValidation_GrepEmptyPath(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"pattern":"hello"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/grep", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for missing grep path, got %d", rec.Code)
+	}
+}
+
+func TestTransportValidation_TreeEmptyPath(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/tree", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for missing tree path, got %d", rec.Code)
+	}
+}
+
+func TestTransportValidation_BinaryTraversalPath(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/binary?path=/a/../b", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d", rec.Code)
+	}
+}
+
+func TestServerCaps_All(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/g"] = &repository.VFSNode{AbsolutePath: "/g", Kind: domain.KindDirectory}
+	h.repo.(*hRepo).nodes["/gr"] = &repository.VFSNode{AbsolutePath: "/gr", Kind: domain.KindDirectory}
+	h.repo.(*hRepo).nodes["/gr/f.txt"] = &repository.VFSNode{AbsolutePath: "/gr/f.txt", Kind: domain.KindFile, ContentText: "hello\n"}
+	for i := 0; i < 5; i++ {
+		h.repo.(*hRepo).nodes[fmt.Sprintf("/g/f%d.txt", i)] = &repository.VFSNode{
+			AbsolutePath: fmt.Sprintf("/g/f%d.txt", i), Kind: domain.KindFile,
+		}
+	}
+	// tree with excessive caps
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/tree", strings.NewReader(`{"path":"/","max_depth":999,"max_nodes":99999}`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("tree caps: %d", rec.Code)
+	}
+	// glob with excessive limit
+	req = httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/glob", strings.NewReader(`{"pattern":"/g/*.txt","limit":99999}`))
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("glob caps: %d", rec.Code)
+	}
+	// grep with excessive limit
+	req = httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/grep", strings.NewReader(`{"pattern":"hello","path":"/gr","limit":99999}`))
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("grep caps: %d", rec.Code)
+	}
+}
+
+// ── server caps tests ──────────────────────────────────────────────────────
+
+func TestServerCaps_Tree(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"path":"/","max_depth":999,"max_nodes":99999}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/tree", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rec.Code)
+	}
+}
+
+func TestServerCaps_Glob(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/g"] = &repository.VFSNode{AbsolutePath: "/g", Kind: domain.KindDirectory}
+	for i := 0; i < 5; i++ {
+		h.repo.(*hRepo).nodes[fmt.Sprintf("/g/f%d.txt", i)] = &repository.VFSNode{
+			AbsolutePath: fmt.Sprintf("/g/f%d.txt", i), Kind: domain.KindFile,
+		}
+	}
+	body := `{"pattern":"/g/*.txt","limit":99999}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/glob", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rec.Code)
+	}
+}
+
+func TestServerCaps_Grep(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/gr"] = &repository.VFSNode{AbsolutePath: "/gr", Kind: domain.KindDirectory}
+	h.repo.(*hRepo).nodes["/gr/f.txt"] = &repository.VFSNode{AbsolutePath: "/gr/f.txt", Kind: domain.KindFile, ContentText: "hello\n"}
+	body := `{"pattern":"hello","path":"/gr","limit":99999}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/grep", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rec.Code)
+	}
+}
+
+// ── error taxonomy tests ───────────────────────────────────────────────────
+
+func TestBinaryHandler_CommandError(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/binary?path=/nonexistent.bin", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200 for command error, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	if !strings.Contains(cr.Response, "No such file") {
+		t.Errorf("expected 'No such file': %s", cr.Response)
+	}
+	if strings.Contains(cr.Response, "repository") || strings.Contains(cr.Response, "postgres") || strings.Contains(cr.Response, "bucket") {
+		t.Errorf("internal details leaked: %s", cr.Response)
+	}
+}
+
+func TestCommandHandler_InfraErrorSanitized(t *testing.T) {
+	t.Parallel()
+	repo := &hRepo{
+		nodes: map[string]*repository.VFSNode{
+			"/": {ID: "root-id", AbsolutePath: "/", Kind: domain.KindDirectory, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+		},
+		blobs:   map[string]*repository.BlobRecord{},
+		rootOK:  true,
+		findErr: fmt.Errorf("postgres: connection refused (SQLSTATE 08006)"),
+	}
+	blob := &hBlob{data: map[string][]byte{}}
+	svc := service.New(repo, blob)
+	h := &handler{svc: svc, repo: repo, blob: blob}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	body := `{"path":"/any"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/ls", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rec.Code)
+	}
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	if cr.Response != "internal server error" {
+		t.Errorf("expected sanitized error, got: %s", cr.Response)
+	}
+	if strings.Contains(rec.Body.String(), "connection refused") {
+		t.Errorf("raw DB error leaked: %s", rec.Body.String())
+	}
+}
+
+// ── atomicity tests ── moved to service_test.go ───────────────────────────

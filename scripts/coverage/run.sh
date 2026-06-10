@@ -37,23 +37,51 @@ docker run --rm \
     go test -p=1 -coverpkg=${MODULE_PATH}/... -coverprofile=/workspace/coverage/cover.out -count=1 \${pkgs}
   "
 
-# ── step 2: parse coverage total ────────────────────────────────────────────
+# ── step 2: parse unit-test coverage total ──────────────────────────────────
 echo ""
-echo "=== step 2: coverage report ==="
+echo "=== step 2: unit-test coverage report ==="
 
 if [ ! -f "${COVER_PROFILE}" ]; then
   echo "ERROR: coverage profile not found at ${COVER_PROFILE}" >&2
   exit 1
 fi
 
-# Extract total coverage percentage from go tool cover output.
 COVERAGE_TOTAL=$(docker run --rm \
   --volume "${REPO_ROOT}:/workspace" \
   --workdir /workspace \
   "${GO_IMAGE}" \
   go tool cover -func=coverage/cover.out 2>&1 | tail -1 | awk '{print $NF}' | sed 's/%//')
 
-echo "repository-wide coverage: ${COVERAGE_TOTAL}% (threshold: ${COVERAGE_TARGET}%)"
+echo "unit-test coverage: ${COVERAGE_TOTAL}% (threshold: ${COVERAGE_TARGET}%)"
+
+# ── step 3: feature tests ───────────────────────────────────────────────────
+FEATURE_RC=0
+if [ "${COVERAGE_ONLY:-}" != "1" ] && [ -x "${REPO_ROOT}/tests/feature/run.sh" ]; then
+  echo ""
+  echo "=== step 3: feature tests ==="
+  "${REPO_ROOT}/tests/feature/run.sh" || FEATURE_RC=$?
+
+  # Merge feature coverage if available.
+  FEATURE_COVER="${COVERAGE_DIR}/feature.out"
+  if [ -f "${FEATURE_COVER}" ]; then
+    echo ""
+    echo "=== step 3b: merging feature coverage ==="
+    # Remove mode line from feature profile, append to main profile.
+    tail -n +2 "${FEATURE_COVER}" >> "${COVER_PROFILE}"
+    COVERAGE_TOTAL=$(docker run --rm \
+      --volume "${REPO_ROOT}:/workspace" \
+      --workdir /workspace \
+      "${GO_IMAGE}" \
+      go tool cover -func=coverage/cover.out 2>&1 | tail -1 | awk '{print $NF}' | sed 's/%//')
+    echo "merged coverage: ${COVERAGE_TOTAL}% (threshold: ${COVERAGE_TARGET}%)"
+  fi
+else
+  echo ""
+  echo "=== step 3: feature tests (skipped) ==="
+fi
+
+# ── result: gate uses final COVERAGE_TOTAL ──────────────────────────────────
+echo ""
 
 # awk-based floating point comparison — no bc dependency.
 COVERAGE_PASS="fail"
@@ -62,19 +90,6 @@ if awk -v total="${COVERAGE_TOTAL}" -v target="${COVERAGE_TARGET}" \
   COVERAGE_PASS="pass"
 fi
 
-# ── step 3: feature tests ───────────────────────────────────────────────────
-FEATURE_RC=0
-if [ "${COVERAGE_ONLY:-}" != "1" ] && [ -x "${REPO_ROOT}/tests/feature/run.sh" ]; then
-  echo ""
-  echo "=== step 3: feature tests ==="
-  "${REPO_ROOT}/tests/feature/run.sh" || FEATURE_RC=$?
-else
-  echo ""
-  echo "=== step 3: feature tests (skipped) ==="
-fi
-
-# ── result ──────────────────────────────────────────────────────────────────
-echo ""
 if [ "${COVERAGE_PASS}" = "fail" ]; then
   echo "FAIL: coverage ${COVERAGE_TOTAL}% below ${COVERAGE_TARGET}% threshold" >&2
   exit 1

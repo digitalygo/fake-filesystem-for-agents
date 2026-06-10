@@ -13,6 +13,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 COMPOSE_FILE="${REPO_ROOT}/compose.yaml"
 HEALTH_TIMEOUT=90
 GO_IMAGE="golang:1.26.4-alpine3.22@sha256:727cfc3c40be55cd1bc9a4a059406b28a059857e3be752aa9d09531e12c20c56"
+MODULE_PATH="github.com/digitalygo/fake-filesystem-for-agents"
 
 PASS=0
 FAIL=0
@@ -174,24 +175,63 @@ else
 fi
 
 echo ""
-echo "--- running database migrations ---"
-docker compose -f "${COMPOSE_FILE}" --profile app run --rm migrate 2>&1 | sed 's/^/  /'
-MIGRATE_RC=$?
-if [ "${MIGRATE_RC}" -eq 0 ]; then
-  pass "database migrations completed"
+echo "--- starting API + migrate (auto-depends) ---"
+# docker compose up -d api auto-runs migrate first because api depends_on
+# migrate with condition: service_completed_successfully.
+docker compose -f "${COMPOSE_FILE}" up -d api 2>&1 | sed 's/^/  /'
+API_UP_RC=$?
+if [ "${API_UP_RC}" -eq 0 ]; then
+  pass "API + migrate started"
 else
-  fail "database migrations failed (exit code ${MIGRATE_RC})"
+  fail "API start failed (exit code ${API_UP_RC})"
+fi
+
+echo ""
+echo "--- waiting up to 30s for API to become healthy ---"
+API_ELAPSED=0
+API_INTERVAL=3
+API_HEALTHY=0
+while [ "${API_ELAPSED}" -lt 30 ]; do
+  API_STATUS=$(docker compose -f "${COMPOSE_FILE}" ps --format json api 2>/dev/null | \
+    head -1 | sed -n 's/.*"Health":"\([^"]*\)".*/\1/p')
+  [ -z "${API_STATUS}" ] && API_STATUS="unknown"
+  if [ "${API_STATUS}" = "healthy" ]; then
+    API_HEALTHY=1
+    echo "  API healthy after ${API_ELAPSED}s"
+    break
+  fi
+  sleep "${API_INTERVAL}"
+  API_ELAPSED=$((API_ELAPSED + API_INTERVAL))
+done
+
+if [ "${API_HEALTHY}" -eq 1 ]; then
+  pass "API service healthy"
+else
+  echo "  API status: ${API_STATUS}"
+  docker compose -f "${COMPOSE_FILE}" logs api 2>&1 | tail -20 | sed 's/^/  /'
+  fail "API service not healthy after 30s"
+fi
+
+echo ""
+echo "--- API health/readiness check ---"
+API_READY=$(docker compose -f "${COMPOSE_FILE}" exec -T api wget -q -O - http://localhost:8080/readyz 2>/dev/null || echo "")
+if echo "${API_READY}" | grep -qF '"status":"ready"'; then
+  pass "API /readyz reports ready"
+else
+  fail "API /readyz did not report ready (got: ${API_READY})"
 fi
 
 echo ""
 echo "--- Go feature tests ---"
 COMPOSE_NETWORK=$(docker inspect vfs-postgres --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' 2>/dev/null || echo "")
 BLOB_IP=$(docker inspect vfs-blob-storage --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 2>/dev/null || echo "")
+API_IP=$(docker inspect vfs-api --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 2>/dev/null || echo "")
 GO_FEATURE_RC=0
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   --network "${COMPOSE_NETWORK}" \
   --add-host "blob-storage:${BLOB_IP}" \
+  --add-host "api:${API_IP}" \
   --volume "${REPO_ROOT}:/workspace" \
   --volume "${HOME}/go/pkg/mod:/go/pkg/mod" \
   --volume "${HOME}/.cache/go-build:/go-cache" \
@@ -207,8 +247,10 @@ docker run --rm \
   --env S3_BUCKET="vfs-blobs" \
   --env S3_REGION="us-east-1" \
   --env S3_USE_PATH_STYLE="true" \
+  --env API_HOST="api" \
+  --env API_PORT="8080" \
   "${GO_IMAGE}" \
-  go test -tags=feature -count=1 -timeout 120s -v ./tests/feature/ 2>&1 | sed 's/^/  /' || GO_FEATURE_RC=$?
+  go test -tags=feature -count=1 -timeout 120s -v -coverpkg=${MODULE_PATH}/... -coverprofile=/workspace/coverage/feature.out ./tests/feature/ 2>&1 | sed 's/^/  /' || GO_FEATURE_RC=$?
 if [ "${GO_FEATURE_RC}" -eq 0 ]; then
   pass "Go feature tests passed"
 else

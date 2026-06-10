@@ -23,6 +23,9 @@ func (r *stubRepo) ListChildren(_ context.Context, _ string) ([]*repository.VFSN
 func (r *stubRepo) ListDescendants(_ context.Context, _ string) ([]*repository.VFSNode, error) {
 	return nil, nil
 }
+func (r *stubRepo) ListDescendantsBounded(_ context.Context, _ string, _ int) ([]*repository.VFSNode, bool, error) {
+	return nil, false, nil
+}
 func (r *stubRepo) HasAnyDescendant(_ context.Context, _ string) (bool, error) { return false, nil }
 func (r *stubRepo) Root(_ context.Context) (*repository.VFSNode, error)        { return nil, nil }
 func (r *stubRepo) CreateBlob(_ context.Context, _ *repository.BlobRecord) error {

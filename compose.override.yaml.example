@@ -1,0 +1,19 @@
+# compose.override.yaml.example — optional host access to internal services
+#
+# Copy to compose.override.yaml (already in .gitignore) to enable host access
+# for postgres and/or blob-storage during local development.
+# The API is already reachable on 127.0.0.1:8080 by default.
+#
+#   cp compose.override.yaml.example compose.override.yaml
+#   docker compose up --build
+
+services:
+  # Uncomment to expose postgres on localhost for psql/pgAdmin:
+  # postgres:
+  #   ports:
+  #     - "127.0.0.1:5432:5432"
+
+  # Uncomment to expose blob-storage S3 on localhost for awscli/S3 browsers:
+  # blob-storage:
+  #   ports:
+  #     - "127.0.0.1:8333:8333"

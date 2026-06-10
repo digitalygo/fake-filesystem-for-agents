@@ -64,6 +64,10 @@ func (t *postgresTx) ListDescendants(ctx context.Context, p string) ([]*VFSNode,
 	r := &postgresRepo{q: t.q}
 	return r.ListDescendants(ctx, p)
 }
+func (t *postgresTx) ListDescendantsBounded(ctx context.Context, p string, maxNodes int) ([]*VFSNode, bool, error) {
+	r := &postgresRepo{q: t.q}
+	return r.ListDescendantsBounded(ctx, p, maxNodes)
+}
 func (t *postgresTx) HasAnyDescendant(ctx context.Context, p string) (bool, error) {
 	r := &postgresRepo{q: t.q}
 	return r.HasAnyDescendant(ctx, p)

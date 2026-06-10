@@ -41,6 +41,9 @@ type Repository interface {
 	MoveSubtree(ctx context.Context, srcPath, dstPath string) error
 	ListChildren(ctx context.Context, parentPath string) ([]*VFSNode, error)
 	ListDescendants(ctx context.Context, rootPath string) ([]*VFSNode, error)
+	// ListDescendantsBounded returns up to maxNodes descendants and a flag indicating
+	// whether more nodes exist beyond the limit.
+	ListDescendantsBounded(ctx context.Context, rootPath string, maxNodes int) ([]*VFSNode, bool, error)
 	HasAnyDescendant(ctx context.Context, rootPath string) (bool, error)
 	Root(ctx context.Context) (*VFSNode, error)
 	CreateBlob(ctx context.Context, blob *BlobRecord) error

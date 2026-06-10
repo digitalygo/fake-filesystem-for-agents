@@ -1,15 +1,14 @@
-# compose.yaml — Plan 1 bootstrap skeleton
-# Infrastructure services (postgres, blob-storage, blob-storage-init) run by default.
-# api and migrate are behind the "app" profile and are truthful placeholders
-# until their respective plans wire them into real binaries.
-#   docker compose up                     # start infrastructure only
-#   docker compose --profile app up       # include api + migrate when ready
-#   docker compose config                 # validate / inspect merged config
+# compose.yaml — fully bootable local development stack
+# All services run by default: postgres, blob-storage, blob-storage-init, migrate, api.
+#   docker compose up --build            # start full stack
+#   docker compose --profile app up      # no-op (profile kept for backward compat)
+#   docker compose config                # validate / inspect merged config
+# Host access: API bound to 127.0.0.1:8080 (loopback only).
+# Postgres and blob-storage are internal-only by default — see compose.override.yaml.example.
 
 networks:
   vfs-net:
     driver: bridge
-    internal: true
 
 volumes:
   postgres_data:
@@ -19,14 +18,8 @@ volumes:
 
 services:
   # ── postgres:18.4-alpine ───────────────────────────────────────────────
-  # All traffic stays on the internal bridge by default. No host ports are
-  # published because vfs-net is internal and the static dev credentials
-  # (POSTGRES_USER/PASSWORD) should never be accessible outside the bridge.
-  # For local dev access (psql, pgAdmin), create a compose.override.yaml:
-  #   services:
-  #     postgres:
-  #       ports:
-  #         - "127.0.0.1:5432:5432"
+  # No host ports published — postgres is reachable only via the compose bridge.
+  # For local dev access (psql, pgAdmin), use compose.override.yaml.example.
   postgres:
     image: postgres:18.4-alpine@sha256:96d56f7f57c6aacd1fcb908bc83b345ec5f83231ee486dd66a1baadce274db88
     container_name: vfs-postgres
@@ -73,12 +66,8 @@ services:
   # MinIO was avoided. As of 2026-06-09, MinIO's Docker distribution and
   # licensing are problematic for greenfield projects. SeaweedFS 4.29 provides
   # a safe S3-compatible local runtime with a single-binary `server -s3` mode.
-  # No host port published by default — S3 traffic stays inside vfs-net.
-  # For local dev access (awscli, s3 browser), create a compose.override.yaml:
-  #   services:
-  #     blob-storage:
-  #       ports:
-  #         - "127.0.0.1:8333:8333"
+  # No host port published by default — S3 traffic stays inside the bridge.
+  # For local dev access (awscli, S3 browser), use compose.override.yaml.example.
   #
   # Runs as root by necessity: the named volume is mounted with root ownership,
   # and SeaweedFS initialises its own directory tree under /data on first start
@@ -160,10 +149,10 @@ services:
       plan: plan-1-bootstrap
       service: blob-storage-init
 
-  # ── api (placeholder — profile: app) ───────────────────────────────────
-  # Builds from Dockerfile target "api". Will run once cmd/api contains real
-  # HTTP handler logic. Until then, this service stays behind the "app" profile.
-  # Environment variables match the agreed bootstrap naming contract.
+  # ── api ──────────────────────────────────────────────────────────────────
+  # Builds from Dockerfile target "api". Bound to 127.0.0.1:8080 so the host
+  # can reach it for local development. Postgres and blob-storage remain
+  # internal-only — no host ports published.
   api:
     build:
       context: .
@@ -181,8 +170,8 @@ services:
       S3_BUCKET: vfs-blobs
       S3_REGION: us-east-1
       S3_USE_PATH_STYLE: "true"
-    expose:
-      - "8080"
+    ports:
+      - "127.0.0.1:8080:8080"
     networks:
       - vfs-net
     depends_on:
@@ -190,9 +179,13 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    profiles:
-      - app
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:8080/readyz | grep -qF '\"status\":\"ready\"' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
     deploy:
       resources:
         limits:
@@ -209,9 +202,9 @@ services:
       plan: plan-1-bootstrap
       service: api
 
-  # ── migrate (placeholder — profile: app) ───────────────────────────────
+  # ── migrate ─────────────────────────────────────────────────────────────
   # Builds from Dockerfile target "migrate". Runs goose migrations against
-  # postgres and exits. Until cmd/migrate is implemented, stays behind "app".
+  # postgres and exits. Runs automatically because api depends_on it.
   migrate:
     build:
       context: .
@@ -226,8 +219,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    profiles:
-      - app
     restart: "no"
     security_opt:
       - no-new-privileges:true

@@ -5,6 +5,7 @@ package feature
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -590,5 +591,108 @@ func TestMoveSubtree_TxAtomicity(t *testing.T) {
 	}
 	if movedChild.ContentText != "a" {
 		t.Errorf("moved child content = %q, want 'a'", movedChild.ContentText)
+	}
+}
+
+func TestRepoPing(t *testing.T) {
+	repo := newRepo(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := repo.Ping(ctx); err != nil {
+		t.Fatalf("repo.Ping: %v", err)
+	}
+}
+
+func TestTxPing(t *testing.T) {
+	repo := newRepo(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tx, err := repo.BeginTx(ctx)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if err := tx.Ping(ctx); err != nil {
+		t.Fatalf("tx.Ping: %v", err)
+	}
+}
+
+func TestTxLockScope(t *testing.T) {
+	repo := newRepo(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tx, err := repo.BeginTx(ctx)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if err := tx.LockScope(ctx, "/"); err != nil {
+		t.Fatalf("tx.LockScope: %v", err)
+	}
+
+	if err := tx.LockScope(ctx, "bad"); err == nil {
+		t.Fatal("tx.LockScope with invalid path should fail")
+	}
+}
+
+func TestRepoLockScope(t *testing.T) {
+	repo := newRepo(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := repo.LockScope(ctx, "/"); err != nil {
+		t.Fatalf("repo.LockScope: %v", err)
+	}
+
+	if err := repo.LockScope(ctx, "bad"); err == nil {
+		t.Fatal("repo.LockScope with invalid path should fail")
+	}
+}
+
+func TestListDescendantsBounded(t *testing.T) {
+	repo := newRepo(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	dirPath := fmt.Sprintf("/bounded-test-%d", time.Now().UnixNano())
+	dirNode := &repository.VFSNode{
+		AbsolutePath: dirPath,
+		Kind:         domain.KindDirectory,
+	}
+	if err := repo.Create(ctx, dirNode); err != nil {
+		t.Fatalf("Create dir: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		node := &repository.VFSNode{
+			AbsolutePath: fmt.Sprintf("%s/f-%d", dirPath, i),
+			Kind:         domain.KindFile,
+		}
+		if err := repo.Create(ctx, node); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+	}
+
+	nodes, hasMore, err := repo.ListDescendantsBounded(ctx, dirPath, 2)
+	if err != nil {
+		t.Fatalf("ListDescendantsBounded: %v", err)
+	}
+	if len(nodes) != 2 {
+		t.Errorf("expected 2, got %d", len(nodes))
+	}
+	if !hasMore {
+		t.Error("expected hasMore with limit 2 and 5 nodes")
+	}
+
+	nodes2, hasMore2, _ := repo.ListDescendantsBounded(ctx, dirPath, 100)
+	if len(nodes2) != 5 {
+		t.Errorf("expected 5, got %d", len(nodes2))
+	}
+	if hasMore2 {
+		t.Error("expected !hasMore")
 	}
 }

@@ -202,6 +202,31 @@ func (r *postgresRepo) ListDescendants(ctx context.Context, rootPath string) ([]
 	defer rows.Close()
 	return scanNodes(rows)
 }
+func (r *postgresRepo) ListDescendantsBounded(ctx context.Context, rootPath string, maxNodes int) ([]*VFSNode, bool, error) {
+	normalized, err := path.Validate(rootPath)
+	if err != nil {
+		return nil, false, fmt.Errorf("repository: ListDescendantsBounded: %w", err)
+	}
+	ptree, err := path.ToLTREE(normalized)
+	if err != nil {
+		return nil, false, fmt.Errorf("repository: ListDescendantsBounded: %w", err)
+	}
+
+	// Fetch maxNodes+1 to detect whether more exist.
+	rows, err := r.q.Query(ctx, querySelectNodes+` WHERE n.path_tree <@ $1 AND n.path_tree != $1 ORDER BY n.path_tree LIMIT $2`, ptree, maxNodes+1)
+	if err != nil {
+		return nil, false, fmt.Errorf("repository: ListDescendantsBounded: %w", err)
+	}
+	defer rows.Close()
+	nodes, err := scanNodes(rows)
+	if err != nil {
+		return nil, false, fmt.Errorf("repository: ListDescendantsBounded: %w", err)
+	}
+	if len(nodes) > maxNodes {
+		return nodes[:maxNodes], true, nil
+	}
+	return nodes, false, nil
+}
 func (r *postgresRepo) HasAnyDescendant(ctx context.Context, rootPath string) (bool, error) {
 	normalized, err := path.Validate(rootPath)
 	if err != nil {
@@ -269,6 +294,7 @@ func (r *postgresRepo) BeginTx(ctx context.Context) (Tx, error) {
 	}
 	return &postgresTx{tx: tx, q: tx}, nil
 }
+
 var querySelectNodes = `
 	SELECT n.id, n.parent_id::text, n.name, n.absolute_path, n.path_tree::text,
 	       n.node_kind, n.content_text, n.blob_id::text,
@@ -276,6 +302,7 @@ var querySelectNodes = `
 	       n.created_at, n.updated_at
 	FROM vfs_nodes n
 `
+
 func findNodeByPath(ctx context.Context, q querier, absolutePath string) (*VFSNode, error) {
 	normalized, err := path.Validate(absolutePath)
 	if err != nil {

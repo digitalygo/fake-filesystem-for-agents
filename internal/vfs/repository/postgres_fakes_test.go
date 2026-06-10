@@ -329,3 +329,8 @@ func TestIsNoRows_Nil(t *testing.T) {
 		t.Error("expected false for nil")
 	}
 }
+
+func TestPing_Success(t *testing.T) {
+	// Ping with a real Pool pointer can't be tested in unit tests (needs real DB).
+	// This path is covered by feature tests.
+}

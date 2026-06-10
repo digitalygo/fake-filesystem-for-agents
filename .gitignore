@@ -43,6 +43,9 @@ Thumbs.db
 .env.*
 !.env.example
 
+# Compose overrides (local dev overrides, not to be committed)
+compose.override.yaml
+
 # Logs
 *.log
 logs/
