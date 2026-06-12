@@ -1,0 +1,846 @@
+openapi: "3.0.3"
+info:
+  title: Virtual Filesystem API
+  description: |
+    HTTP API for a virtual filesystem backed by PostgreSQL and S3-compatible
+    blob storage. Commands are dispatched through a unified POST endpoint that
+    returns shell-style output in a JSON envelope. Command-level failures
+    produce HTTP 200 with error text in the `response` field; transport
+    validation errors produce HTTP 400; infrastructure failures produce 500.
+  version: "1.0.0"
+  contact:
+    name: DigItalyGo
+
+servers:
+  - url: http://{host}:{port}
+    description: Local development server
+    variables:
+      host:
+        default: "127.0.0.1"
+        description: API host
+      port:
+        default: "8080"
+        description: API port
+
+paths:
+  # ── operational endpoints ──────────────────────────────────────────────
+
+  /healthz:
+    get:
+      summary: Liveness check
+      description: Returns 200 if the process is running. Does not check dependencies.
+      operationId: healthz
+      tags: [operational]
+      responses:
+        "200":
+          description: Process is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              example:
+                status: ok
+
+  /readyz:
+    get:
+      summary: Readiness check
+      description: |
+        Returns 200 if all dependencies (PostgreSQL, ltree persistence, blob
+        storage) are reachable. Returns 503 with error details if any check
+        fails.
+      operationId: readyz
+      tags: [operational]
+      responses:
+        "200":
+          description: All dependencies are ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyResponse"
+              example:
+                status: ready
+        "503":
+          description: One or more dependencies are not ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyErrorResponse"
+              example:
+                status: "not ready"
+                errors:
+                  - "postgres unreachable"
+                  - "blob storage unreachable"
+
+  # ── command dispatch ───────────────────────────────────────────────────
+
+  /v1/filesystem/commands/{command}:
+    post:
+      summary: Execute a filesystem command
+      description: |
+        Dispatches a command to the virtual filesystem. All fields in the
+        request body are optional and only relevant fields are consumed by
+        each command (see per-command examples below).
+
+        **Error model:**
+        - Command-level failures return HTTP **200** with error text in the
+          `response` field.
+        - Transport validation errors (missing required fields, invalid paths)
+          return HTTP **400**.
+        - Infrastructure failures (database errors, blob storage errors) return HTTP **500** with a sanitized message.
+
+        **`convert_file` format support:**
+        - Document sources: md, markdown, docx, odt, txt, rtf, html, htm, csv, tsv, xlsx
+        - Document targets: md, markdown, docx, odt, txt, rtf, html, htm, pdf
+        - PDF input is not supported. xlsx, csv, tsv are not valid document targets.
+        - Media conversions use a common extension allowlist (mp4, webm, mkv, mov, avi, mp3, wav, flac, ogg, aac, wma, m4a, opus, gif, png, jpg, jpeg, webp, bmp, tiff, svg).
+        - Support is pair-based, not all-to-all.
+        - Template behavior: templates use `--reference-doc` for docx/odt targets, `--template` otherwise.
+        - Converted text outputs (md, txt, html, csv, tsv) are readable via `read_file`; binary outputs (pdf, docx, odt, rtf, media) go through blob storage.
+      operationId: command
+      tags: [commands]
+      parameters:
+        - name: command
+          in: path
+          required: true
+          description: Command name
+          schema:
+            type: string
+            enum:
+              - ls
+              - read_file
+              - touch
+              - rm
+              - cp
+              - mv
+              - mkdir
+              - tree
+              - edit_file
+              - write_file
+              - glob
+              - grep
+              - get_file_metadata
+              - convert_file
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CommandRequest"
+            examples:
+              ls:
+                summary: List directory contents
+                value:
+                  path: "/home"
+              read_file:
+                summary: Read file contents
+                value:
+                  path: "/home/notes.txt"
+                  from: 1
+                  to: 50
+              read_file_default_range:
+                summary: Read file with default range (first 1000 lines)
+                value:
+                  path: "/home/notes.txt"
+              touch:
+                summary: Create empty file or update timestamp
+                value:
+                  path: "/home/newfile.txt"
+              rm:
+                summary: Remove a file
+                value:
+                  path: "/home/oldfile.txt"
+              rm_recursive:
+                summary: Remove a directory recursively
+                value:
+                  path: "/home/olddir"
+                  recursive: true
+              cp:
+                summary: Copy a file
+                value:
+                  source: "/home/src.txt"
+                  destination: "/home/dst.txt"
+              cp_recursive:
+                summary: Copy a directory recursively
+                value:
+                  source: "/home/srcdir"
+                  destination: "/home/dstdir"
+                  recursive: true
+              cp_overwrite:
+                summary: Copy with overwrite
+                value:
+                  source: "/home/src.txt"
+                  destination: "/home/existing.txt"
+                  overwrite: true
+              mv:
+                summary: Move or rename a file
+                value:
+                  source: "/home/oldname.txt"
+                  destination: "/home/newname.txt"
+              mv_overwrite:
+                summary: Move with overwrite
+                value:
+                  source: "/home/src.txt"
+                  destination: "/home/existing.txt"
+                  overwrite: true
+              mkdir:
+                summary: Create a directory
+                value:
+                  path: "/home/newdir"
+              mkdir_parents:
+                summary: Create directory and all missing parents
+                value:
+                  path: "/home/a/b/c"
+                  parents: true
+              tree:
+                summary: Render directory tree
+                value:
+                  path: "/home"
+                  max_depth: 3
+                  max_nodes: 500
+              tree_defaults:
+                summary: Render tree with server defaults (depth 8, nodes 2000)
+                value:
+                  path: "/home"
+              edit_file_append:
+                summary: Append text to a file
+                value:
+                  path: "/home/notes.txt"
+                  mode: "append"
+                  new_text_value: "new line of text\n"
+              edit_file_replace_range:
+                summary: Replace text in a file
+                value:
+                  path: "/home/notes.txt"
+                  mode: "replace_range"
+                  old_text_value: "old content"
+                  new_text_value: "new content"
+              write_file_text:
+                summary: Write text content to a file
+                value:
+                  path: "/home/newfile.txt"
+                  content_text: "Hello, world!\n"
+              write_file_overwrite:
+                summary: Write text content with overwrite
+                value:
+                  path: "/home/existing.txt"
+                  content_text: "replacement content\n"
+                  overwrite: true
+              write_file_binary:
+                summary: Write base64-encoded binary content
+                value:
+                  path: "/home/image.png"
+                  content_binary: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+              glob:
+                summary: Find files matching a glob pattern
+                value:
+                  pattern: "/home/**/*.txt"
+                  limit: 50
+              glob_default_limit:
+                summary: Glob with default limit (200)
+                value:
+                  pattern: "/home/**/*.go"
+              grep:
+                summary: Search for a pattern in files
+                value:
+                  pattern: "TODO"
+                  path: "/home"
+                  include_glob: "*.go"
+                  limit: 20
+              grep_regex:
+                summary: Search with regex
+                value:
+                  pattern: "func\\s+\\w+"
+                  path: "/home"
+                  regex: true
+                  limit: 50
+              grep_ignore_case:
+                summary: Case-insensitive search
+                value:
+                  pattern: "error"
+                  path: "/home"
+                  ignore_case: true
+              convert_file_doc:
+                summary: Convert a Markdown file to PDF
+                value:
+                  source: "/docs/report.md"
+                  destination: "/docs/report.pdf"
+              convert_file_doc_template:
+                summary: Convert to docx with a reference document template
+                value:
+                  source: "/docs/notes.md"
+                  destination: "/docs/notes.docx"
+                  template_path: "/templates/corp-style.docx"
+                  overwrite: true
+              convert_file_media:
+                summary: Convert a video with encoding parameters
+                value:
+                  source: "/media/clip.mov"
+                  destination: "/media/clip.mp4"
+                  video_codec: "libx264"
+                  video_bitrate: "2M"
+                  audio_codec: "aac"
+              convert_file_image:
+                summary: Resize an image
+                value:
+                  source: "/media/logo.png"
+                  destination: "/media/logo.webp"
+                  width: 800
+                  height: 600
+              get_file_metadata:
+                summary: Get file metadata
+                value:
+                  path: "/home/notes.txt"
+      responses:
+        "200":
+          description: |
+            Command executed successfully, or command-level error occurred.
+            Check the `response` field for shell-style output text or error
+            messages.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommandResult"
+              examples:
+                success:
+                  summary: Successful ls output
+                  value:
+                    response: "notes.txt\nreadme.md\nsrc/"
+                success_truncated:
+                  summary: Successful but truncated output
+                  value:
+                    response: "line 1\nline 2\n[output truncated after 1000 lines]\n"
+                    truncated: true
+                convert_file_success:
+                  summary: Successful conversion (empty response on success)
+                  value:
+                    response: ""
+                convert_file_error:
+                  summary: Conversion validation error
+                  value:
+                    response: "convert_file: unsupported conversion from 'pdf' to 'md'"
+                command_error:
+                  summary: Command-level error (e.g. file not found)
+                  value:
+                    response: "ls: cannot access '/nonexistent': No such file or directory"
+        "400":
+          description: |
+            Transport validation error. Returned when the request body is
+            malformed, the command name is unknown, or required path/pattern
+            fields are missing or invalid.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommandResult"
+              examples:
+                missing_command:
+                  summary: Missing command name
+                  value:
+                    response: "missing command"
+                unknown_command:
+                  summary: Unknown command name
+                  value:
+                    response: "unknown command: foobar"
+                invalid_body:
+                  summary: Malformed JSON body
+                  value:
+                    response: "invalid request body: unexpected end of JSON input"
+                invalid_path:
+                  summary: Path validation failure
+                  value:
+                    response: "path must be absolute (start with /)"
+                missing_path:
+                  summary: Required field missing
+                  value:
+                    response: "path is required"
+        "500":
+          description: |
+            Infrastructure failure. The server encountered an internal error
+            (database, blob storage, or unexpected condition). The error
+            message is sanitized.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommandResult"
+              example:
+                response: "internal server error"
+
+  # ── binary download ────────────────────────────────────────────────────
+
+  /v1/filesystem/binary:
+    get:
+      summary: Download binary file content
+      description: |
+        Streams the raw binary content of a file. If the path points to a
+        text file or a blob-backed binary file, the content is streamed
+        directly with appropriate Content-Type and Content-Disposition
+        headers.
+
+        Command-level errors (path not found, is a directory, etc.) return
+        HTTP 200 with a JSON error body so callers can distinguish transport
+        failures from logical errors.
+      operationId: getBinary
+      tags: [commands]
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: |
+            Absolute path to the file. Must start with `/` and must not
+            contain traversal segments (`..`, `.`).
+          schema:
+            type: string
+            example: "/home/report.pdf"
+      responses:
+        "200":
+          description: |
+            Binary content streamed successfully, or a command-level error
+            returned as JSON. Callers should inspect the Content-Type header
+            to distinguish:
+            - Binary content: `application/octet-stream` or the file's
+              MIME type (e.g. `image/png`, `text/plain`).
+            - Command error: `application/json`.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+              description: |
+                Raw file bytes. A Content-Disposition header with the
+                original filename is included when available.
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommandResult"
+              examples:
+                not_found:
+                  summary: File not found
+                  value:
+                    response: "/nonexistent.bin: No such file or directory"
+                is_directory:
+                  summary: Path is a directory
+                  value:
+                    response: "/home: Is a directory"
+        "400":
+          description: Transport validation error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommandResult"
+              examples:
+                missing_path:
+                  summary: Missing path parameter
+                  value:
+                    response: "missing path parameter"
+                invalid_path:
+                  summary: Invalid path
+                  value:
+                    response: "path must be absolute (start with /)"
+        "500":
+          description: Infrastructure failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommandResult"
+              example:
+                response: "internal server error"
+
+# ── component schemas ──────────────────────────────────────────────────────
+
+components:
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+          description: Always `ok` when the process is running.
+
+    ReadyResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ready]
+          description: Always `ready` when all dependencies are healthy.
+
+    ReadyErrorResponse:
+      type: object
+      required: [status, errors]
+      properties:
+        status:
+          type: string
+          enum: ["not ready"]
+          description: Indicates one or more dependencies are unhealthy.
+        errors:
+          type: array
+          description: List of dependency failure descriptions.
+          items:
+            type: string
+          example:
+            - "postgres unreachable"
+            - "blob storage unreachable"
+
+    CommandResult:
+      type: object
+      required: [response]
+      properties:
+        response:
+          type: string
+          description: |
+            Shell-style output text. On success this contains the command
+            output (e.g. directory listing, file contents, tree rendering).
+            On command-level failures this contains an error message (e.g.
+            "No such file or directory"). Always present.
+        truncated:
+          type: boolean
+          description: |
+            Present and `true` when the output was truncated because it
+            exceeded the command's output limit (e.g. `read_file` defaults
+            to 1000 lines, `tree` caps at 2000 nodes, `grep` caps at 200
+            matches, `glob` caps at 200 matches).
+
+    CommandRequest:
+      type: object
+      description: |
+        Unified request body for all filesystem commands. Every field is
+        optional; each command consumes only the fields it needs. Fields
+        not relevant to a command are silently ignored.
+
+        **Path validation:** paths must be absolute (start with `/`) and
+        must not contain traversal segments (`..`, `.`).
+
+        **Server caps:** the server silently clamps caller-controlled limits
+        to safe maximums:
+        - `max_depth`: capped at 8
+        - `max_nodes`: capped at 2000
+        - `limit` for `glob`: capped at 200
+        - `limit` for `grep`: capped at 200
+      properties:
+        path:
+          type: string
+          description: |
+            Absolute filesystem path (e.g. `/home/file.txt`). Must start
+            with `/` and contain no traversal segments.
+
+            Used by: `ls`, `read_file`, `touch`, `rm`, `mkdir`, `tree`,
+            `edit_file`, `write_file`, `grep`, `get_file_metadata`.
+          example: "/home/notes.txt"
+
+        from:
+          type: integer
+          description: |
+            Start line number for `read_file` range (1-indexed, inclusive).
+            If both `from` and `to` are omitted or 0, defaults to lines
+            1–1000.
+
+            Used by: `read_file`.
+          example: 10
+
+        to:
+          type: integer
+          description: |
+            End line number for `read_file` range (1-indexed, inclusive).
+            If `from` is set and `to` is 0/omitted, reads from `from` to end
+            of file.
+
+            Used by: `read_file`.
+          example: 50
+
+        recursive:
+          type: boolean
+          description: |
+            Enable recursive operation.
+
+            - `rm`: when `true`, recursively delete a non-empty directory.
+              Without it, non-empty directories are rejected.
+            - `cp`: when `true`, recursively copy a directory and all its
+              descendants. Without it, directory copy is rejected.
+
+            Used by: `rm`, `cp`.
+
+        overwrite:
+          type: boolean
+          description: |
+            Allow overwriting an existing destination.
+
+            - `cp`: when `true`, overwrite the destination file if it
+              exists.
+            - `mv`: when `true`, atomically delete and replace the
+              destination.
+            - `write_file`: when `true`, replace an existing file instead
+              of failing.
+
+            Used by: `cp`, `mv`, `write_file`, `convert_file`.
+
+        parents:
+          type: boolean
+          description: |
+            When `true`, create all missing parent directories (equivalent to
+            `mkdir -p`).
+
+            Used by: `mkdir`.
+
+        source:
+          type: string
+          description: |
+            Absolute path to the source file or directory.
+
+            Used by: `cp`, `mv`, `convert_file`.
+          example: "/home/src.txt"
+
+        destination:
+          type: string
+          description: |
+            Absolute path to the destination file or directory.
+
+            Used by: `cp`, `mv`, `convert_file`.
+          example: "/home/dst.txt"
+
+        max_depth:
+          type: integer
+          description: |
+            Maximum tree depth to render. Server caps at 8. Values ≤ 0 or
+            above the cap use the cap value.
+
+            Used by: `tree`.
+          example: 3
+
+        max_nodes:
+          type: integer
+          description: |
+            Maximum number of nodes to include in tree output. Server caps
+            at 2000. Values ≤ 0 or above the cap use the cap value.
+
+            Used by: `tree`.
+          example: 500
+
+        mode:
+          type: string
+          enum: [replace_range, append]
+          description: |
+            Edit operation mode.
+
+            - `replace_range`: find the first occurrence of `old_text_value`
+              and replace it with `new_text_value`. Fails if the pattern is
+              not found or is ambiguous (more than one match).
+            - `append`: append `new_text_value` to the end of the file.
+
+            Used by: `edit_file`.
+
+        old_text_value:
+          type: string
+          description: |
+            Exact text to find and replace. Must be non-empty. The match
+            must be unique (exactly one occurrence) in the file.
+
+            Used by: `edit_file` with `mode: replace_range`.
+
+        new_text_value:
+          type: string
+          description: |
+            Replacement text for `edit_file` in either mode:
+            - `replace_range`: replaces `old_text_value`.
+            - `append`: appended to end of file.
+
+            Used by: `edit_file`.
+
+        content_text:
+          type: string
+          description: |
+            UTF-8 text content to write to the file. At least one of
+            `content_text` or `content_binary` is required.
+
+            Used by: `write_file`.
+
+        content_binary:
+          type: string
+          description: |
+            Base64-encoded binary content to write to the file. At least
+            one of `content_text` or `content_binary` is required.
+            Stored in blob storage with MIME type
+            `application/octet-stream`.
+
+            Used by: `write_file`.
+
+        pattern:
+          type: string
+          description: |
+            - `glob`: glob pattern for matching file paths. Must be an
+              absolute path (start with `/`). Supports `*`, `?`, and `**`
+              (recursive wildcard).
+            - `grep`: literal string or regex pattern to search for. Must
+              be non-empty.
+
+            Used by: `glob`, `grep`.
+          example: "/home/**/*.go"
+
+        regex:
+          type: boolean
+          description: |
+            When `true`, treat the `grep` pattern as a Go-compatible regular
+            expression.
+
+            Used by: `grep`.
+
+        ignore_case:
+          type: boolean
+          description: |
+            When `true`, perform case-insensitive matching in `grep`. For
+            literal searches the pattern and file contents are lowercased
+            before comparison; for regex searches the `(?i)` flag is
+            prepended to the pattern.
+
+            Used by: `grep`.
+
+        include_glob:
+          type: string
+          description: |
+            Optional glob pattern to filter which files `grep` searches.
+            Absolute patterns (starting with `/`) match full paths;
+            relative patterns (e.g. `*.go`) match file basenames.
+
+            Used by: `grep`.
+          example: "*.go"
+
+        limit:
+          type: integer
+          description: |
+            Maximum number of results.
+
+            - `glob`: max number of matching paths. Server caps at 200.
+            - `grep`: max number of matching lines. Server caps at 200.
+
+            Used by: `glob`, `grep`.
+          example: 50
+
+        template_path:
+          type: string
+          description: |
+            Absolute path to a template file for use during document
+            conversion. For `docx` and `odt` targets the template is
+            passed as `--reference-doc` to pandoc; for all other
+            document targets it is passed as `--template`.
+
+            Used by: `convert_file`.
+          example: "/templates/corp-style.docx"
+
+        video_codec:
+          type: string
+          description: |
+            Video codec to pass to ffmpeg (`-c:v`). Only valid for
+            media conversions.
+
+            Used by: `convert_file`.
+          example: "libx264"
+
+        audio_codec:
+          type: string
+          description: |
+            Audio codec to pass to ffmpeg (`-c:a`). Only valid for
+            media conversions.
+
+            Used by: `convert_file`.
+          example: "aac"
+
+        video_bitrate:
+          type: string
+          description: |
+            Video bitrate to pass to ffmpeg (`-b:v`). Only valid for
+            media conversions.
+
+            Used by: `convert_file`.
+          example: "2M"
+
+        audio_bitrate:
+          type: string
+          description: |
+            Audio bitrate to pass to ffmpeg (`-b:a`). Only valid for
+            media conversions.
+
+            Used by: `convert_file`.
+          example: "128k"
+
+        width:
+          type: integer
+          description: |
+            Output width in pixels. Requires `height` to also be set.
+            Passed to ffmpeg as `-vf scale=W:H`. Only valid for media
+            conversions.
+
+            Used by: `convert_file`.
+          example: 1920
+
+        height:
+          type: integer
+          description: |
+            Output height in pixels. Requires `width` to also be set.
+            Passed to ffmpeg as `-vf scale=W:H`. Only valid for media
+            conversions.
+
+            Used by: `convert_file`.
+          example: 1080
+
+        frame_rate:
+          type: integer
+          description: |
+            Output frame rate to pass to ffmpeg (`-r`). Only valid for
+            media conversions.
+
+            Used by: `convert_file`.
+          example: 30
+
+        sample_rate:
+          type: integer
+          description: |
+            Audio sample rate to pass to ffmpeg (`-ar`). Only valid for
+            media conversions.
+
+            Used by: `convert_file`.
+          example: 44100
+
+        channels:
+          type: integer
+          description: |
+            Number of audio channels to pass to ffmpeg (`-ac`). Only
+            valid for media conversions.
+
+            Used by: `convert_file`.
+          example: 2
+
+        preset:
+          type: string
+          description: |
+            Encoding preset to pass to ffmpeg (`-preset`). Only valid
+            for media conversions.
+
+            Used by: `convert_file`.
+          example: "medium"
+
+        crf:
+          type: integer
+          description: |
+            Constant rate factor to pass to ffmpeg (`-crf`). Only valid
+            for media conversions.
+
+            Used by: `convert_file`.
+          example: 23
+
+        start_time:
+          type: string
+          description: |
+            Start time offset to pass to ffmpeg (`-ss`). Only valid for
+            media conversions.
+
+            Used by: `convert_file`.
+          example: "00:01:30"
+
+        duration:
+          type: string
+          description: |
+            Duration limit to pass to ffmpeg (`-t`). Only valid for
+            media conversions.
+
+            Used by: `convert_file`.
+          example: "00:05:00"
