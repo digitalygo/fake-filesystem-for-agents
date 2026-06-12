@@ -8,6 +8,8 @@
 *.out
 bin/
 dist/
+/api
+/converter
 
 # Go coverage
 *.coverprofile

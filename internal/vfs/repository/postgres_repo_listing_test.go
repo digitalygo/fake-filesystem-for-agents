@@ -229,3 +229,12 @@ func TestHasAnyDescendant_DBError(t *testing.T) {
 		t.Fatal("expected db error")
 	}
 }
+
+func TestListDescendantsBounded_InvalidPath(t *testing.T) {
+	t.Parallel()
+	r := makeRepo(&fakeQuerier{})
+	_, _, err := r.ListDescendantsBounded(context.Background(), "bad", 10)
+	if err == nil {
+		t.Fatal("expected error for invalid path")
+	}
+}

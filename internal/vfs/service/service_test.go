@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/digitalygo/fake-filesystem-for-agents/internal/converter"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/blob"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/domain"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/repository"
@@ -27,6 +28,7 @@ type fakeRepo struct {
 	descErr    error
 	pingErr    error
 	beginTxErr error
+	lockErr    error
 	blobRefs   map[string]bool
 }
 
@@ -216,7 +218,7 @@ func (r *fakeRepo) DeleteBlob(_ context.Context, id string) error {
 	return nil
 }
 
-func (r *fakeRepo) LockScope(_ context.Context, _ string) error { return nil }
+func (r *fakeRepo) LockScope(_ context.Context, _ string) error { return r.lockErr }
 func (r *fakeRepo) Ping(_ context.Context) error                { return r.pingErr }
 func (r *fakeRepo) BeginTx(_ context.Context) (repository.Tx, error) {
 	if r.beginTxErr != nil {
@@ -2771,5 +2773,1551 @@ func TestGlob_Bounded(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(result.Response), "\n")
 	if len(lines) > 4 {
 		t.Errorf("expected <= 4 lines (3 matches + truncation), got %d: %s", len(lines), result.Response)
+	}
+}
+
+// ── fake converter for ConvertFile tests ─────────────────────────────────────
+
+type fakeConverter struct {
+	pingErr          error
+	docResult        []byte
+	docErr           error
+	docContentType   string
+	mediaResult      []byte
+	mediaErr         error
+	mediaContentType string
+}
+
+func (c *fakeConverter) Ping(ctx context.Context) error {
+	return c.pingErr
+}
+
+func (c *fakeConverter) ConvertDocument(ctx context.Context, req converter.DocumentRequest) (*converter.ConvertResponse, error) {
+	if c.docErr != nil {
+		return nil, c.docErr
+	}
+	ct := c.docContentType
+	if ct == "" {
+		ct = "text/markdown"
+	}
+	return &converter.ConvertResponse{Data: c.docResult, ContentType: ct}, nil
+}
+
+func (c *fakeConverter) ConvertMedia(ctx context.Context, req converter.MediaRequest) (*converter.ConvertResponse, error) {
+	if c.mediaErr != nil {
+		return nil, c.mediaErr
+	}
+	ct := c.mediaContentType
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	return &converter.ConvertResponse{Data: c.mediaResult, ContentType: ct}, nil
+}
+
+// ── ConvertFile tests ───────────────────────────────────────────────────────
+
+func TestConvertFile_NotConfigured(t *testing.T) {
+	t.Parallel()
+	svc := service.New(newFakeRepo(), newFakeBlob())
+	// No converter set.
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/doc.pdf",
+	})
+	if err != nil {
+		t.Errorf("expected command-level error, got infra error: %v", err)
+	}
+	if !strings.Contains(result.Response, "not configured") {
+		t.Errorf("expected 'not configured', got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_SourceNotFound(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/nonexistent.md",
+		Destination: "/out.pdf",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "No such file") {
+		t.Errorf("expected 'No such file', got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_SourceIsDirectory(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/",
+		Destination: "/out.pdf",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "Is a directory") {
+		t.Errorf("expected 'Is a directory', got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_UnsupportedPair(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.pdf"] = &repository.VFSNode{
+		AbsolutePath: "/doc.pdf", Name: "doc.pdf", Kind: domain.KindFile, ContentText: "pdf content",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	// pdf input is not supported
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.pdf",
+		Destination: "/out.md",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "PDF input is not supported") {
+		t.Errorf("expected 'PDF input is not supported', got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_DocumentSuccess_TextOutput(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("<h1>Hello</h1>"), docContentType: "text/html"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.html",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Response != "" {
+		t.Errorf("expected empty response, got: %s", result.Response)
+	}
+
+	// Verify destination was created with text content.
+	node, err := repo.FindByPath(context.Background(), "/out.html")
+	if err != nil {
+		t.Fatalf("find out.html: %v", err)
+	}
+	if node == nil {
+		t.Fatal("expected /out.html to exist")
+	}
+	if node.ContentText != "<h1>Hello</h1>" {
+		t.Errorf("expected '<h1>Hello</h1>', got: %q", node.ContentText)
+	}
+	if node.MIMEType != "text/html" {
+		t.Errorf("expected text/html MIME, got: %s", node.MIMEType)
+	}
+}
+
+func TestConvertFile_DocumentSuccess_BinaryOutput(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("PDF_DATA"), docContentType: "application/pdf"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.pdf",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Response != "" {
+		t.Errorf("expected empty response, got: %s", result.Response)
+	}
+
+	node, err := repo.FindByPath(context.Background(), "/out.pdf")
+	if err != nil {
+		t.Fatalf("find out.pdf: %v", err)
+	}
+	if node == nil {
+		t.Fatal("expected /out.pdf to exist")
+	}
+	if node.BlobID == nil {
+		t.Fatal("expected blob ID for binary output")
+	}
+	if node.MIMEType != "application/pdf" {
+		t.Errorf("expected application/pdf MIME, got: %s", node.MIMEType)
+	}
+}
+
+func TestConvertFile_OverwriteSafety(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	repo.nodes["/existing.html"] = &repository.VFSNode{
+		AbsolutePath: "/existing.html", Name: "existing.html", Kind: domain.KindFile, ContentText: "old",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("<h1>Hello</h1>"), docContentType: "text/html"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	// Without overwrite: should fail.
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/existing.html",
+		Overwrite:   false,
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "File exists") {
+		t.Errorf("expected 'File exists', got: %s", result.Response)
+	}
+
+	// With overwrite: should succeed.
+	result, err = svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/existing.html",
+		Overwrite:   true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Response != "" {
+		t.Errorf("expected empty response, got: %s", result.Response)
+	}
+
+	node, err := repo.FindByPath(context.Background(), "/existing.html")
+	if err != nil {
+		t.Fatalf("find existing.html: %v", err)
+	}
+	if node.ContentText != "<h1>Hello</h1>" {
+		t.Errorf("expected overwritten content, got: %q", node.ContentText)
+	}
+}
+
+func TestConvertFile_TemplatePathValidation(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	// Template path that doesn't exist.
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:       "/doc.md",
+		Destination:  "/out.pdf",
+		TemplatePath: "/nonexistent.docx",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "No such file") {
+		t.Errorf("expected 'No such file' for template, got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_TemplateDirectory(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	// "/" is a directory
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:       "/doc.md",
+		Destination:  "/out.pdf",
+		TemplatePath: "/",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "Is a directory") {
+		t.Errorf("expected 'Is a directory' for template, got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_MissingParent(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/nonexistent/out.html",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "No such file or directory") {
+		t.Errorf("expected 'No such file' for parent, got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_MediaSuccess(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/audio.mp3"] = &repository.VFSNode{
+		AbsolutePath: "/audio.mp3", Name: "audio.mp3", Kind: domain.KindFile,
+		BlobID:    stringPtr("b-audio"),
+		MIMEType:  "audio/mpeg",
+		SizeBytes: 100,
+	}
+	blob := newFakeBlob()
+	blob.store["audio-key"] = []byte("mp3-bytes")
+	repo.blobs["b-audio"] = &repository.BlobRecord{ID: "b-audio", StorageKey: "audio-key", SizeBytes: 100, MIMEType: "audio/mpeg"}
+	conv := &fakeConverter{mediaResult: []byte("ogg-bytes"), mediaContentType: "audio/ogg"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/audio.mp3",
+		Destination: "/audio.ogg",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Response != "" {
+		t.Errorf("expected empty response, got: %s", result.Response)
+	}
+
+	node, err := repo.FindByPath(context.Background(), "/audio.ogg")
+	if err != nil {
+		t.Fatalf("find audio.ogg: %v", err)
+	}
+	if node == nil {
+		t.Fatal("expected /audio.ogg to exist")
+	}
+	if node.BlobID == nil {
+		t.Fatal("expected blob ID for binary media output")
+	}
+}
+
+func TestConvertFile_InfraError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docErr: fmt.Errorf("converter down")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	_, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.html",
+	})
+	// Generic converter errors (network/5xx) are infrastructure errors (500).
+	if err == nil {
+		t.Error("expected infrastructure error, got command-level result")
+	}
+	if !strings.Contains(err.Error(), "converter down") {
+		t.Errorf("expected 'converter down' in error, got: %v", err)
+	}
+}
+
+func TestConvertFile_InvalidSourcePath(t *testing.T) {
+	t.Parallel()
+	svc := service.New(newFakeRepo(), newFakeBlob())
+	svc.SetConverter(&fakeConverter{docResult: []byte("x")})
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "relative/path.md",
+		Destination: "/out.html",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "must be absolute") {
+		t.Errorf("expected must be absolute, got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_InvalidDestinationPath(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	svc := service.New(repo, newFakeBlob())
+	svc.SetConverter(&fakeConverter{docResult: []byte("x")})
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "relative/out.html",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "must be absolute") {
+		t.Errorf("expected must be absolute, got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_NoExtension(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc"] = &repository.VFSNode{
+		AbsolutePath: "/doc", Name: "doc", Kind: domain.KindFile, ContentText: "content",
+	}
+	svc := service.New(repo, newFakeBlob())
+	svc.SetConverter(&fakeConverter{docResult: []byte("x")})
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc",
+		Destination: "/out.html",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "cannot determine source format") {
+		t.Errorf("expected 'cannot determine source format', got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_ReadFromBlob(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	blob := newFakeBlob()
+	blob.store["docx-key"] = []byte("docx-content")
+
+	blobID := "b-docx"
+	repo.blobs[blobID] = &repository.BlobRecord{ID: blobID, StorageKey: "docx-key", SizeBytes: 12, MIMEType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
+	repo.nodes["/doc.docx"] = &repository.VFSNode{
+		AbsolutePath: "/doc.docx", Name: "doc.docx", Kind: domain.KindFile,
+		BlobID:    &blobID,
+		MIMEType:  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		SizeBytes: 12,
+	}
+
+	conv := &fakeConverter{docResult: []byte("converted-md"), docContentType: "text/markdown"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.docx",
+		Destination: "/out.md",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Response != "" {
+		t.Errorf("expected empty response, got: %s", result.Response)
+	}
+
+	node, err := repo.FindByPath(context.Background(), "/out.md")
+	if err != nil {
+		t.Fatalf("find out.md: %v", err)
+	}
+	if node == nil {
+		t.Fatal("expected /out.md to exist")
+	}
+	if node.ContentText != "converted-md" {
+		t.Errorf("expected 'converted-md', got: %q", node.ContentText)
+	}
+}
+
+func stringPtr(s string) *string { return &s }
+
+// ── error branch coverage tests ─────────────────────────────────────────────
+
+// fakeRepo error-injection fields for uncovered branches.
+// Add blobFindErr and blobCreateErr support to the fakeRepo.
+// We patch the fakeRepo inline by wrapping it in a struct with these fields.
+
+func TestConvertFile_PersistBinaryOutput_PutError_CoversBlobPut(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	blob := &blobPutErrStore{fakeBlob: newFakeBlob()}
+	conv := &fakeConverter{docResult: []byte("PDF_DATA"), docContentType: "application/pdf"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	_, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.pdf",
+	})
+	if err == nil {
+		t.Fatal("expected infrastructure error from blob.Put failure")
+	}
+	if !strings.Contains(err.Error(), "put failed") {
+		t.Errorf("expected 'put failed' in error, got: %v", err)
+	}
+}
+
+// blobPutErrStore wraps a fakeBlob but fails Put.
+type blobPutErrStore struct{ *fakeBlob }
+
+func (b *blobPutErrStore) Put(_ context.Context, _ io.Reader, _ int64) (string, error) {
+	return "", fmt.Errorf("put failed")
+}
+
+func TestConvertFile_PersistBinaryOutput_CreateBlobError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	// Inject a repo that fails CreateBlob. Wrap fakeRepo.
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("PDF_DATA"), docContentType: "application/pdf"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	// Replace the repo on the service with one that fails CreateBlob.
+	repoFailCreateBlob := &createBlobErrRepo{fakeRepo: repo}
+	svc2 := service.New(repoFailCreateBlob, blob)
+	svc2.SetConverter(conv)
+
+	_, err := svc2.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.pdf",
+	})
+	if err == nil {
+		t.Fatal("expected infrastructure error from CreateBlob failure")
+	}
+	if !strings.Contains(err.Error(), "createblob failed") {
+		t.Errorf("expected 'createblob failed', got: %v", err)
+	}
+}
+
+// createBlobErrRepo wraps fakeRepo and fails CreateBlob.
+type createBlobErrRepo struct{ *fakeRepo }
+
+func (r *createBlobErrRepo) CreateBlob(_ context.Context, _ *repository.BlobRecord) error {
+	return fmt.Errorf("createblob failed")
+}
+
+func TestConvertFile_PersistTextOutput_DuplicateCreateRace(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted"), docContentType: "text/markdown"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	// Prepopulate the destination so Create fails with "duplicate"
+	repo.nodes["/out.md"] = &repository.VFSNode{
+		AbsolutePath: "/out.md", Kind: domain.KindFile, ContentText: "existing",
+	}
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.md",
+	})
+	if err != nil {
+		t.Errorf("expected command-level error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "File exists") {
+		t.Errorf("expected 'File exists', got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_PersistBinaryOutput_DuplicateCreateRace(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("PDF_DATA"), docContentType: "application/pdf"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	// Prepopulate destination so Create fails with "duplicate" after blob upload.
+	repo.nodes["/out.pdf"] = &repository.VFSNode{
+		AbsolutePath: "/out.pdf", Kind: domain.KindFile, ContentText: "existing",
+	}
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.pdf",
+	})
+	if err != nil {
+		t.Errorf("expected command-level error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "File exists") {
+		t.Errorf("expected 'File exists', got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_BinaryOutput_OverwriteExisting(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	repo.nodes["/out.pdf"] = &repository.VFSNode{
+		AbsolutePath: "/out.pdf", Name: "out.pdf", Kind: domain.KindFile, ContentText: "old",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("NEW_PDF_DATA"), docContentType: "application/pdf"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.pdf",
+		Overwrite:   true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Response != "" {
+		t.Errorf("expected empty response, got: %s", result.Response)
+	}
+	// Verify the node was updated with binary blob.
+	node, err := repo.FindByPath(context.Background(), "/out.pdf")
+	if err != nil {
+		t.Fatalf("find out.pdf: %v", err)
+	}
+	if node.BlobID == nil {
+		t.Fatal("expected blob ID for overwritten binary output")
+	}
+	if node.ContentText != "" {
+		t.Errorf("expected empty content text for binary, got: %q", node.ContentText)
+	}
+}
+
+func TestConvertFile_TextOutput_OverwriteExisting(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	repo.nodes["/out.html"] = &repository.VFSNode{
+		AbsolutePath: "/out.html", Name: "out.html", Kind: domain.KindFile, ContentText: "old",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("<h1>New</h1>"), docContentType: "text/html"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.html",
+		Overwrite:   true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Response != "" {
+		t.Errorf("expected empty response, got: %s", result.Response)
+	}
+	node, _ := repo.FindByPath(context.Background(), "/out.html")
+	if node.ContentText != "<h1>New</h1>" {
+		t.Errorf("expected '<h1>New</h1>', got: %q", node.ContentText)
+	}
+	if node.BlobID != nil {
+		t.Error("expected no blob ID for text output overwrite")
+	}
+}
+
+func TestConvertFile_DestinationIsDirectory(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	repo.nodes["/outdir.html"] = &repository.VFSNode{
+		AbsolutePath: "/outdir.html", Kind: domain.KindDirectory,
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/outdir.html",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "cannot overwrite directory") {
+		t.Errorf("expected 'cannot overwrite directory', got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_NoTargetExtension(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/output",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "cannot determine target format") {
+		t.Errorf("expected 'cannot determine target format', got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_SourceBlobOpenError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	blob := newFakeBlob()
+	blobID := "b-docx"
+	// Register a blob record but DON'T put data in blob store — Open will fail.
+	repo.blobs[blobID] = &repository.BlobRecord{ID: blobID, StorageKey: "no-such-key", SizeBytes: 12, MIMEType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}
+	repo.nodes["/doc.docx"] = &repository.VFSNode{
+		AbsolutePath: "/doc.docx", Name: "doc.docx", Kind: domain.KindFile,
+		BlobID:    &blobID,
+		MIMEType:  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		SizeBytes: 12,
+	}
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	_, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.docx",
+		Destination: "/out.md",
+	})
+	if err == nil {
+		t.Fatal("expected infrastructure error from blob.Open failure")
+	}
+}
+
+func TestConvertFile_SourceBlobFindError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.docx"] = &repository.VFSNode{
+		AbsolutePath: "/doc.docx", Name: "doc.docx", Kind: domain.KindFile,
+		BlobID:    stringPtr("b-bad"),
+		MIMEType:  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		SizeBytes: 12,
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+
+	// Wrap repo so FindBlob returns an error.
+	svc := service.New(&findBlobErrRepo{fakeRepo: repo}, blob)
+	svc.SetConverter(conv)
+
+	_, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.docx",
+		Destination: "/out.md",
+	})
+	if err == nil {
+		t.Fatal("expected infrastructure error from FindBlob failure")
+	}
+}
+
+type findBlobErrRepo struct{ *fakeRepo }
+
+func (r *findBlobErrRepo) FindBlob(_ context.Context, _ string) (*repository.BlobRecord, error) {
+	return nil, fmt.Errorf("findblob failed")
+}
+
+func TestConvertFile_MediaOverwrite(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	blob := newFakeBlob()
+	blob.store["audio-key"] = []byte("mp3-bytes")
+	blobID := "b-audio"
+	repo.blobs[blobID] = &repository.BlobRecord{ID: blobID, StorageKey: "audio-key", SizeBytes: 100, MIMEType: "audio/mpeg"}
+	repo.nodes["/audio.mp3"] = &repository.VFSNode{
+		AbsolutePath: "/audio.mp3", Name: "audio.mp3", Kind: domain.KindFile,
+		BlobID:    &blobID,
+		MIMEType:  "audio/mpeg",
+		SizeBytes: 100,
+	}
+	repo.nodes["/audio.ogg"] = &repository.VFSNode{
+		AbsolutePath: "/audio.ogg", Name: "audio.ogg", Kind: domain.KindFile, ContentText: "old",
+	}
+	conv := &fakeConverter{mediaResult: []byte("ogg-bytes"), mediaContentType: "audio/ogg"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/audio.mp3",
+		Destination: "/audio.ogg",
+		Overwrite:   true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Response != "" {
+		t.Errorf("expected empty, got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_MediaValidationError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	blob := newFakeBlob()
+	blob.store["media-key"] = []byte("media-bytes")
+	blobID := "b-media"
+	repo.blobs[blobID] = &repository.BlobRecord{ID: blobID, StorageKey: "media-key", SizeBytes: 100, MIMEType: "video/mp4"}
+	repo.nodes["/video.mp4"] = &repository.VFSNode{
+		AbsolutePath: "/video.mp4", Name: "video.mp4", Kind: domain.KindFile,
+		BlobID:    &blobID,
+		MIMEType:  "video/mp4",
+		SizeBytes: 100,
+	}
+	conv := &fakeConverter{
+		mediaErr: &converter.ValidationError{Message: "invalid codec: bad-codec"},
+	}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/video.mp4",
+		Destination: "/video.webm",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "invalid codec: bad-codec") {
+		t.Errorf("expected validation error message, got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_DocValidationError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{
+		docErr: &converter.ValidationError{Message: "unsupported source format 'bad'"},
+	}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.pdf",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "unsupported source format") {
+		t.Errorf("expected validation error, got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_TemplateReadError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	blobID := "b-tpl"
+	// Template has a blob but the blob store doesn't have the data.
+	repo.blobs[blobID] = &repository.BlobRecord{ID: blobID, StorageKey: "no-tpl-key", SizeBytes: 5, MIMEType: "text/plain"}
+	repo.nodes["/tpl.docx"] = &repository.VFSNode{
+		AbsolutePath: "/tpl.docx", Name: "tpl.docx", Kind: domain.KindFile,
+		BlobID:    &blobID,
+		MIMEType:  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		SizeBytes: 5,
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted"), docContentType: "text/markdown"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	_, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:       "/doc.md",
+		Destination:  "/out.md",
+		TemplatePath: "/tpl.docx",
+	})
+	if err == nil {
+		t.Fatal("expected infrastructure error from template blob read failure")
+	}
+}
+
+func TestConvertFile_UnsupportedConversion_NotDocNorMedia(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	// xlsx is in docSourceFormats, but csv is NOT in docTargetFormats (it's source-only).
+	// So converting xlsx -> csv is neither isDoc nor isMedia, triggering unsupported.
+	repo.nodes["/data.xlsx"] = &repository.VFSNode{
+		AbsolutePath: "/data.xlsx", Name: "data.xlsx", Kind: domain.KindFile, ContentText: "xlsx-data",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/data.xlsx",
+		Destination: "/data.csv",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "unsupported conversion") {
+		t.Errorf("expected 'unsupported conversion', got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_SourceFindError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	repo.findErr = fmt.Errorf("db error")
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	_, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.pdf",
+	})
+	if err == nil {
+		t.Fatal("expected infrastructure error from FindByPath failure")
+	}
+}
+
+func TestConvertFile_DestinationParentNotDirectory(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	// /existing is a file, not a directory — so /existing/out.html has a non-dir parent.
+	repo.nodes["/existing"] = &repository.VFSNode{
+		AbsolutePath: "/existing", Kind: domain.KindFile, ContentText: "data",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/existing/out.html",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "No such file or directory") {
+		t.Errorf("expected 'No such file or directory', got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_TemplateReadNodeDataError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	blobID := "b-tpl2"
+	// Template has blob but blob store doesn't have it — Open call fails.
+	repo.blobs[blobID] = &repository.BlobRecord{ID: blobID, StorageKey: "ghost-key", SizeBytes: 5, MIMEType: "text/plain"}
+	repo.nodes["/tpl.docx"] = &repository.VFSNode{
+		AbsolutePath: "/tpl.docx", Name: "tpl.docx", Kind: domain.KindFile,
+		BlobID: &blobID, MIMEType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	_, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:       "/doc.md",
+		Destination:  "/out.md",
+		TemplatePath: "/tpl.docx",
+	})
+	if err == nil {
+		t.Fatal("expected infrastructure error from template blob read failure")
+	}
+}
+
+func TestConvertFile_PersistBinaryOutput_UpdateError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	repo.nodes["/out.pdf"] = &repository.VFSNode{
+		AbsolutePath: "/out.pdf", Name: "out.pdf", Kind: domain.KindFile, ContentText: "old",
+	}
+	repo.updateErr = fmt.Errorf("update error")
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("PDF_DATA"), docContentType: "application/pdf"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	_, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.pdf",
+		Overwrite:   true,
+	})
+	if err == nil {
+		t.Fatal("expected infrastructure error from Update failure")
+	}
+}
+
+func TestConvertFile_PersistTextOutput_UpdateError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	repo.nodes["/out.md"] = &repository.VFSNode{
+		AbsolutePath: "/out.md", Name: "out.md", Kind: domain.KindFile, ContentText: "old",
+	}
+	repo.updateErr = fmt.Errorf("update error")
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("new-content"), docContentType: "text/markdown"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	_, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.md",
+		Overwrite:   true,
+	})
+	if err == nil {
+		t.Fatal("expected infrastructure error from Update failure")
+	}
+}
+
+func TestConvertFile_PersistBinaryOutput_CreateError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	repo.createErr = fmt.Errorf("create error")
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("PDF_DATA"), docContentType: "application/pdf"}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	_, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.pdf",
+	})
+	if err == nil {
+		t.Fatal("expected infrastructure error from Create failure")
+	}
+}
+
+func TestConvertFile_MediaInfraError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	blob := newFakeBlob()
+	blob.store["media-key"] = []byte("media-bytes")
+	blobID := "b-med"
+	repo.blobs[blobID] = &repository.BlobRecord{ID: blobID, StorageKey: "media-key", SizeBytes: 100, MIMEType: "video/mp4"}
+	repo.nodes["/video.mp4"] = &repository.VFSNode{
+		AbsolutePath: "/video.mp4", Name: "video.mp4", Kind: domain.KindFile,
+		BlobID: &blobID, MIMEType: "video/mp4", SizeBytes: 100,
+	}
+	conv := &fakeConverter{mediaErr: fmt.Errorf("converter down")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	_, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/video.mp4",
+		Destination: "/video.webm",
+	})
+	if err == nil {
+		t.Fatal("expected infrastructure error")
+	}
+}
+
+func TestConvertFile_InvalidTemplatePath(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Name: "doc.md", Kind: domain.KindFile, ContentText: "# Hello",
+	}
+	blob := newFakeBlob()
+	conv := &fakeConverter{docResult: []byte("converted")}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:       "/doc.md",
+		Destination:  "/out.pdf",
+		TemplatePath: "relative/template.docx",
+	})
+	if err != nil {
+		t.Errorf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "must be absolute") {
+		t.Errorf("expected must be absolute, got: %s", result.Response)
+	}
+}
+
+
+
+
+// ── Mv/Cp coverage gap tests ────────────────────────────────────────────────
+
+func TestMv_OverwriteBeginTxError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/src.txt"] = &repository.VFSNode{AbsolutePath: "/src.txt", Kind: domain.KindFile}
+	repo.nodes["/dst.txt"] = &repository.VFSNode{AbsolutePath: "/dst.txt", Kind: domain.KindFile}
+	repo.beginTxErr = fmt.Errorf("tx error")
+	svc := service.New(repo, newFakeBlob())
+
+	_, err := svc.Mv(context.Background(), "/src.txt", "/dst.txt", true)
+	if err == nil {
+		t.Fatal("expected infrastructure error")
+	}
+}
+
+func TestMv_OverwriteMoveSubtreeError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/src.txt"] = &repository.VFSNode{AbsolutePath: "/src.txt", Kind: domain.KindFile}
+	repo.nodes["/dst.txt"] = &repository.VFSNode{AbsolutePath: "/dst.txt", Kind: domain.KindFile}
+	repo.moveErr = fmt.Errorf("move error")
+	svc := service.New(repo, newFakeBlob())
+
+	_, err := svc.Mv(context.Background(), "/src.txt", "/dst.txt", true)
+	if err == nil {
+		t.Fatal("expected infrastructure error")
+	}
+}
+
+func TestMv_NonOverwriteMoveSubtreeError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/src.txt"] = &repository.VFSNode{AbsolutePath: "/src.txt", Kind: domain.KindFile}
+	repo.moveErr = fmt.Errorf("move error")
+	svc := service.New(repo, newFakeBlob())
+
+	_, err := svc.Mv(context.Background(), "/src.txt", "/new.txt", false)
+	if err == nil {
+		t.Fatal("expected infrastructure error")
+	}
+}
+
+func TestCp_CreateDstError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/src.txt"] = &repository.VFSNode{AbsolutePath: "/src.txt", Kind: domain.KindFile, ContentText: "hello"}
+	repo.createErr = fmt.Errorf("create error")
+	svc := service.New(repo, newFakeBlob())
+
+	_, err := svc.Cp(context.Background(), "/src.txt", "/dst.txt", false, false)
+	if err == nil {
+		t.Fatal("expected infrastructure error")
+	}
+}
+
+func TestCp_CommitError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/src.txt"] = &repository.VFSNode{AbsolutePath: "/src.txt", Kind: domain.KindFile, ContentText: "hello"}
+
+	// Need to test commit error. Use a tx that fails on Commit.
+	// Wrap repo's BeginTx so the returned tx fails on Commit.
+	failCommitRepo := &commitErrRepo{fakeRepo: repo}
+	svc2 := service.New(failCommitRepo, newFakeBlob())
+
+	_, err := svc2.Cp(context.Background(), "/src.txt", "/dst.txt", false, false)
+	if err == nil {
+		t.Fatal("expected infrastructure error from commit failure")
+	}
+}
+
+type commitErrRepo struct{ *fakeRepo }
+
+func (r *commitErrRepo) BeginTx(_ context.Context) (repository.Tx, error) {
+	return &commitErrTx{repo: r.fakeRepo, fakeTx: &fakeTx{repo: r.fakeRepo}}, nil
+}
+
+type commitErrTx struct {
+	repo *fakeRepo
+	*fakeTx
+}
+
+func (t *commitErrTx) Commit(_ context.Context) error { return fmt.Errorf("commit error") }
+func (t *commitErrTx) Rollback(_ context.Context) error { return nil }
+func (t *commitErrTx) BeginTx(_ context.Context) (repository.Tx, error) { return nil, nil }
+
+func TestCp_DirCopyCreateError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/src"] = &repository.VFSNode{AbsolutePath: "/src", Kind: domain.KindDirectory}
+	repo.nodes["/src/a.txt"] = &repository.VFSNode{AbsolutePath: "/src/a.txt", Kind: domain.KindFile, ContentText: "a"}
+	repo.createErr = fmt.Errorf("create error")
+	svc := service.New(repo, newFakeBlob())
+
+	_, err := svc.Cp(context.Background(), "/src", "/dst", true, false)
+	if err == nil {
+		t.Fatal("expected infrastructure error from dir create failure")
+	}
+}
+
+
+
+func TestCp_DirCopyCommitError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/src"] = &repository.VFSNode{AbsolutePath: "/src", Kind: domain.KindDirectory}
+	repo.nodes["/src/a.txt"] = &repository.VFSNode{AbsolutePath: "/src/a.txt", Kind: domain.KindFile, ContentText: "a"}
+	failCommitRepo := &commitErrRepo{fakeRepo: repo}
+	svc := service.New(failCommitRepo, newFakeBlob())
+
+	_, err := svc.Cp(context.Background(), "/src", "/dst", true, false)
+	if err == nil {
+		t.Fatal("expected infrastructure error from dir copy commit failure")
+	}
+}
+
+func TestMv_SrcFindErrorDuringOverwrite(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/src.txt"] = &repository.VFSNode{AbsolutePath: "/src.txt", Kind: domain.KindFile}
+	repo.nodes["/dst.txt"] = &repository.VFSNode{AbsolutePath: "/dst.txt", Kind: domain.KindFile}
+	repo.findErr = fmt.Errorf("find error")
+	svc := service.New(repo, newFakeBlob())
+
+	_, err := svc.Mv(context.Background(), "/src.txt", "/dst.txt", true)
+	if err == nil {
+		t.Fatal("expected infrastructure error from find failure")
+	}
+}
+
+
+
+
+
+// ── LSPath FindByPath error test ────────────────────────────────────────────
+
+func TestLSPath_FindByPathError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.findErr = fmt.Errorf("db error")
+	svc := service.New(repo, newFakeBlob())
+
+	_, err := svc.LSPath(context.Background(), "/any")
+	if err == nil {
+		t.Fatal("expected infrastructure error from FindByPath failure")
+	}
+}
+
+
+// ── Cp LockScope error test ────────────────────────────────────────────────
+
+func TestCp_LockScopeError(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/src.txt"] = &repository.VFSNode{AbsolutePath: "/src.txt", Kind: domain.KindFile, ContentText: "hello"}
+	repo.lockErr = fmt.Errorf("lock error")
+	svc := service.New(repo, newFakeBlob())
+
+	_, err := svc.Cp(context.Background(), "/src.txt", "/dst.txt", false, false)
+	if err == nil {
+		t.Fatal("expected infrastructure error from lock scope failure")
+	}
+}
+
+// ── stale destination race protection tests ──────────────────────────────────
+
+// fakeConverterWithCallback calls a callback during conversion to simulate
+// concurrent filesystem mutations.
+type fakeConverterWithCallback struct {
+	docResult      []byte
+	docContentType string
+	docCallback    func() // Called during ConvertDocument to mutate repo state.
+}
+
+func (c *fakeConverterWithCallback) Ping(ctx context.Context) error { return nil }
+
+func (c *fakeConverterWithCallback) ConvertDocument(ctx context.Context, req converter.DocumentRequest) (*converter.ConvertResponse, error) {
+	if c.docCallback != nil {
+		c.docCallback()
+	}
+	ct := c.docContentType
+	if ct == "" {
+		ct = "text/markdown"
+	}
+	return &converter.ConvertResponse{Data: c.docResult, ContentType: ct}, nil
+}
+
+func (c *fakeConverterWithCallback) ConvertMedia(ctx context.Context, req converter.MediaRequest) (*converter.ConvertResponse, error) {
+	if c.docCallback != nil {
+		c.docCallback()
+	}
+	return &converter.ConvertResponse{Data: c.docResult, ContentType: "application/octet-stream"}, nil
+}
+
+func TestConvertFile_DestinationDeletedDuringConversion_Overwrite(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	// Pre-create destination file so pre-conversion check finds it.
+	repo.nodes["/out.txt"] = &repository.VFSNode{
+		ID: "old-dst-id", AbsolutePath: "/out.txt", Name: "out.txt",
+		Kind: domain.KindFile, ContentText: "old content", SizeBytes: 11,
+	}
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		ID: "src-id", AbsolutePath: "/doc.md", Name: "doc.md",
+		Kind: domain.KindFile, ContentText: "# Hello", SizeBytes: 7,
+	}
+	blob := newFakeBlob()
+
+	// During conversion, delete the destination to simulate a concurrent rm.
+	conv := &fakeConverterWithCallback{
+		docResult: []byte("converted output"),
+		docCallback: func() {
+			delete(repo.nodes, "/out.txt")
+		},
+	}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.txt",
+		Overwrite:   true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected infra error: %v", err)
+	}
+	if result.Response != "" {
+		t.Errorf("expected empty response, got: %s", result.Response)
+	}
+	// After overwrite with destination deleted during conversion, a new node
+	// should have been created at /out.txt.
+	dst, _ := repo.FindByPath(context.Background(), "/out.txt")
+	if dst == nil {
+		t.Fatal("destination should exist after overwrite")
+	}
+	if dst.ContentText != "converted output" {
+		t.Errorf("expected converted output, got: %s", dst.ContentText)
+	}
+}
+
+func TestConvertFile_DestinationCreatedDuringConversion_NoOverwrite(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		ID: "src-id", AbsolutePath: "/doc.md", Name: "doc.md",
+		Kind: domain.KindFile, ContentText: "# Hello", SizeBytes: 7,
+	}
+	blob := newFakeBlob()
+
+	// During conversion, create a file at the destination path (simulates
+	// a concurrent write_file).
+	conv := &fakeConverterWithCallback{
+		docResult: []byte("converted output"),
+		docCallback: func() {
+			repo.nodes["/out.txt"] = &repository.VFSNode{
+				ID: "race-id", AbsolutePath: "/out.txt", Name: "out.txt",
+				Kind: domain.KindFile, ContentText: "raced content", SizeBytes: 12,
+			}
+		},
+	}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.txt",
+		Overwrite:   false,
+	})
+	if err != nil {
+		t.Fatalf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "File exists") {
+		t.Errorf("expected 'File exists', got: %s", result.Response)
+	}
+	// The raced content should still be intact — conversion output was NOT written.
+	dst, _ := repo.FindByPath(context.Background(), "/out.txt")
+	if dst == nil {
+		t.Fatal("destination should still exist")
+	}
+	if dst.ContentText != "raced content" {
+		t.Errorf("expected raced content preserved, got: %s", dst.ContentText)
+	}
+}
+
+func TestConvertFile_DestinationReplacedByDirectoryDuringConversion(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/out.txt"] = &repository.VFSNode{
+		ID: "old-dst-id", AbsolutePath: "/out.txt", Name: "out.txt",
+		Kind: domain.KindFile, ContentText: "old", SizeBytes: 3,
+	}
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		ID: "src-id", AbsolutePath: "/doc.md", Name: "doc.md",
+		Kind: domain.KindFile, ContentText: "# Hello", SizeBytes: 7,
+	}
+	blob := newFakeBlob()
+
+	// During conversion, replace destination with a directory.
+	conv := &fakeConverterWithCallback{
+		docResult: []byte("converted"),
+		docCallback: func() {
+			delete(repo.nodes, "/out.txt")
+			repo.nodes["/out.txt"] = &repository.VFSNode{
+				ID: "dir-id", AbsolutePath: "/out.txt", Name: "out.txt",
+				Kind: domain.KindDirectory,
+			}
+		},
+	}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.txt",
+		Overwrite:   true,
+	})
+	if err != nil {
+		t.Fatalf("expected command error, got infra: %v", err)
+	}
+	if !strings.Contains(result.Response, "cannot overwrite directory") {
+		t.Errorf("expected 'cannot overwrite directory', got: %s", result.Response)
+	}
+}
+
+func TestConvertFile_DestinationCreatedDuringConversion_Overwrite(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	repo.nodes["/doc.md"] = &repository.VFSNode{
+		ID: "src-id", AbsolutePath: "/doc.md", Name: "doc.md",
+		Kind: domain.KindFile, ContentText: "# Hello", SizeBytes: 7,
+	}
+	blob := newFakeBlob()
+
+	// During conversion, create a file at the destination. With overwrite=true,
+	// the conversion should still overwrite the newly created file.
+	conv := &fakeConverterWithCallback{
+		docResult: []byte("converted output"),
+		docCallback: func() {
+			repo.nodes["/out.txt"] = &repository.VFSNode{
+				ID: "race-id", AbsolutePath: "/out.txt", Name: "out.txt",
+				Kind: domain.KindFile, ContentText: "raced", SizeBytes: 5,
+			}
+		},
+	}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.md",
+		Destination: "/out.txt",
+		Overwrite:   true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected infra error: %v", err)
+	}
+	if result.Response != "" {
+		t.Errorf("expected empty response, got: %s", result.Response)
+	}
+	dst, _ := repo.FindByPath(context.Background(), "/out.txt")
+	if dst == nil {
+		t.Fatal("destination should exist after overwrite")
+	}
+	if dst.ContentText != "converted output" {
+		t.Errorf("expected converted output, got: %s", dst.ContentText)
+	}
+}
+
+func TestConvertFile_BinaryDestinationDeletedDuringConversion_Overwrite(t *testing.T) {
+	t.Parallel()
+	repo := newFakeRepo()
+	// Pre-create a binary destination (has blobID, not ContentText).
+	existingBlobID := "old-blob-id"
+	repo.nodes["/out.png"] = &repository.VFSNode{
+		ID: "old-dst-id", AbsolutePath: "/out.png", Name: "out.png",
+		Kind: domain.KindFile, BlobID: &existingBlobID, SizeBytes: 100, MIMEType: "image/png",
+	}
+	repo.nodes["/doc.png"] = &repository.VFSNode{
+		ID: "src-id", AbsolutePath: "/doc.png", Name: "doc.png",
+		Kind: domain.KindFile, ContentText: "fake png", SizeBytes: 8,
+	}
+	blob := newFakeBlob()
+
+	conv := &fakeConverterWithCallback{
+		docResult: []byte("converted binary"),
+		docCallback: func() {
+			delete(repo.nodes, "/out.png")
+		},
+	}
+	svc := service.New(repo, blob)
+	svc.SetConverter(conv)
+
+	result, err := svc.ConvertFile(context.Background(), service.ConvertFileParams{
+		Source:      "/doc.png",
+		Destination: "/out.png",
+		Overwrite:   true,
+	})
+	if err != nil {
+		t.Fatalf("unexpected infra error: %v", err)
+	}
+	if result.Response != "" {
+		t.Errorf("expected empty response, got: %s", result.Response)
+	}
+	dst, _ := repo.FindByPath(context.Background(), "/out.png")
+	if dst == nil {
+		t.Fatal("destination should exist after overwrite")
+	}
+	if dst.BlobID == nil {
+		t.Error("expected blob ID set on destination")
+	}
+	if dst.BlobID != nil && *dst.BlobID == existingBlobID {
+		t.Error("expected new blob ID, not old blob ID")
 	}
 }

@@ -4,6 +4,7 @@
 // Frozen env names from the Plan 1 contract: HTTP_PORT, POSTGRES_DSN,
 // S3_ENDPOINT, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_BUCKET,
 // S3_REGION, S3_USE_PATH_STYLE.
+// Plan 3: adds CONVERTER_URL for the file-conversion sidecar.
 package config
 
 import (
@@ -16,14 +17,15 @@ import (
 // Config holds the application configuration. All fields are zero-valued
 // until populated by FromEnv() or an explicit loader.
 type Config struct {
-	HTTPPort       string
-	PostgresDSN    string
-	S3Endpoint     string
-	S3AccessKeyID  string
-	S3SecretKey    string
-	S3Bucket       string
-	S3Region       string
-	S3UsePathStyle bool
+	HTTPPort          string
+	PostgresDSN       string
+	S3Endpoint        string
+	S3AccessKeyID     string
+	S3SecretKey       string
+	S3Bucket          string
+	S3Region          string
+	S3UsePathStyle    bool
+	ConverterEndpoint string
 }
 
 // New returns a zero-valued Config. Callers must populate fields via
@@ -34,7 +36,7 @@ func New() *Config {
 }
 
 // FromEnv populates fields from environment variables using the frozen
-// Plan 1 env names. Returns the same Config for chaining.
+// Plan 1 env names plus ConverterURL. Returns the same Config for chaining.
 func (c *Config) FromEnv() *Config {
 	c.HTTPPort = os.Getenv("HTTP_PORT")
 	c.PostgresDSN = os.Getenv("POSTGRES_DSN")
@@ -46,12 +48,12 @@ func (c *Config) FromEnv() *Config {
 	if v := strings.ToLower(os.Getenv("S3_USE_PATH_STYLE")); v == "true" || v == "1" {
 		c.S3UsePathStyle = true
 	}
+	c.ConverterEndpoint = os.Getenv("CONVERTER_URL")
 	return c
 }
 
 // Validate returns an error if any required field is missing or invalid.
-// All DB and S3 fields known to be required in Plan 1 are checked here
-// so future consumers cannot silently operate with missing configuration.
+// ConverterEndpoint is optional — when empty, conversion commands will fail.
 func (c *Config) Validate() error {
 	var errs []error
 

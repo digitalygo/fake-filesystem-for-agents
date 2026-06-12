@@ -28,6 +28,9 @@ func TestNew_ReturnsZeroValues(t *testing.T) {
 	if c.S3SecretKey != "" {
 		t.Error("S3SecretKey should be empty — fail-closed")
 	}
+	if c.ConverterEndpoint != "" {
+		t.Error("ConverterEndpoint should be empty — fail-closed")
+	}
 }
 
 func TestValidate_FailsOnEmptyConfig(t *testing.T) {
@@ -65,6 +68,16 @@ func TestValidate_PassesOnFullConfig(t *testing.T) {
 	}
 }
 
+func TestValidate_ConverterOptional(t *testing.T) {
+	t.Parallel()
+	// ConverterEndpoint is optional — validation should pass without it.
+	c := populatedConfig()
+	c.ConverterEndpoint = ""
+	if err := c.Validate(); err != nil {
+		t.Errorf("Validate() should pass without ConverterEndpoint, got: %v", err)
+	}
+}
+
 func TestFromEnv_PopulatesFields(t *testing.T) {
 	// Not parallel: modifies environment.
 	envs := map[string]string{
@@ -76,6 +89,7 @@ func TestFromEnv_PopulatesFields(t *testing.T) {
 		"S3_BUCKET":            "bkt",
 		"S3_REGION":            "eu-west-1",
 		"S3_USE_PATH_STYLE":    "true",
+		"CONVERTER_URL":        "http://converter:8081",
 	}
 	for k, v := range envs {
 		os.Setenv(k, v)
@@ -94,6 +108,17 @@ func TestFromEnv_PopulatesFields(t *testing.T) {
 	}
 	if !c.S3UsePathStyle {
 		t.Error("S3UsePathStyle should be true")
+	}
+	if c.ConverterEndpoint != "http://converter:8081" {
+		t.Errorf("ConverterEndpoint = %q, want 'http://converter:8081'", c.ConverterEndpoint)
+	}
+}
+
+func TestFromEnv_ConverterEmpty(t *testing.T) {
+	// Not parallel: modifies environment.
+	c := config.New().FromEnv()
+	if c.ConverterEndpoint != "" {
+		t.Errorf("ConverterEndpoint should be empty by default, got %q", c.ConverterEndpoint)
 	}
 }
 

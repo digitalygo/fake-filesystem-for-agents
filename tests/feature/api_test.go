@@ -712,3 +712,337 @@ func TestHTTPCommands_AdditionalCoverage(t *testing.T) {
 		}
 	})
 }
+
+func TestHTTPCommands_ConvertFile(t *testing.T) {
+	ts := time.Now().UnixNano()
+	testDir := fmt.Sprintf("/convert-test-%d", ts)
+	runCommand(t, "mkdir", map[string]any{"path": testDir})
+	defer runCommand(t, "rm", map[string]any{"path": testDir, "recursive": true})
+
+	t.Run("markdown to txt", func(t *testing.T) {
+		runCommand(t, "write_file", map[string]any{
+			"path":         testDir + "/doc.md",
+			"content_text": "# Hello\n\nThis is a test document.\n",
+		})
+		r := runCommand(t, "convert_file", map[string]any{
+			"source":      testDir + "/doc.md",
+			"destination": testDir + "/doc.txt",
+		})
+		if r.Response != "" {
+			t.Errorf("convert_file md→txt: expected empty response, got %q", r.Response)
+		}
+		// Verify output exists and is readable.
+		r2 := runCommand(t, "read_file", map[string]any{
+			"path": testDir + "/doc.txt",
+		})
+		if !strings.Contains(r2.Response, "Hello") {
+			t.Errorf("convert_file: expected 'Hello' in output, got %q", r2.Response)
+		}
+	})
+
+	t.Run("markdown to pdf", func(t *testing.T) {
+		runCommand(t, "write_file", map[string]any{
+			"path":         testDir + "/report.md",
+			"content_text": "# Report\n\nContent goes here.\n",
+		})
+		r := runCommand(t, "convert_file", map[string]any{
+			"source":      testDir + "/report.md",
+			"destination": testDir + "/report.pdf",
+		})
+		if r.Response != "" {
+			t.Errorf("convert_file md→pdf: expected empty response, got %q", r.Response)
+		}
+		// Binary output — verify file exists via ls.
+		r2 := runCommand(t, "ls", map[string]any{"path": testDir})
+		if !strings.Contains(r2.Response, "report.pdf") {
+			t.Errorf("convert_file: expected report.pdf in listing, got %q", r2.Response)
+		}
+	})
+
+	t.Run("markdown to txt with overwrite", func(t *testing.T) {
+		// Write initial content.
+		runCommand(t, "write_file", map[string]any{
+			"path":         testDir + "/over.md",
+			"content_text": "# Original\n",
+		})
+		// Convert first time (creates over.txt).
+		runCommand(t, "convert_file", map[string]any{
+			"source":      testDir + "/over.md",
+			"destination": testDir + "/over.txt",
+		})
+		// Write new source content.
+		runCommand(t, "write_file", map[string]any{
+			"path":         testDir + "/over.md",
+			"content_text": "# Updated\n",
+			"overwrite":    true,
+		})
+		// Convert again with overwrite.
+		r := runCommand(t, "convert_file", map[string]any{
+			"source":      testDir + "/over.md",
+			"destination": testDir + "/over.txt",
+			"overwrite":   true,
+		})
+		if r.Response != "" {
+			t.Errorf("convert_file with overwrite: expected empty, got %q", r.Response)
+		}
+		r2 := runCommand(t, "read_file", map[string]any{"path": testDir + "/over.txt"})
+		if !strings.Contains(r2.Response, "Updated") {
+			t.Errorf("convert_file overwrite: expected Updated, got %q", r2.Response)
+		}
+	})
+
+	t.Run("source is directory", func(t *testing.T) {
+		runCommand(t, "mkdir", map[string]any{"path": testDir + "/srcdir"})
+		r := runCommand(t, "convert_file", map[string]any{
+			"source":      testDir + "/srcdir",
+			"destination": testDir + "/out.txt",
+		})
+		if !strings.Contains(r.Response, "Is a directory") {
+			t.Errorf("convert_file on dir: expected Is a directory, got %q", r.Response)
+		}
+	})
+
+	t.Run("nonexistent source", func(t *testing.T) {
+		r := runCommand(t, "convert_file", map[string]any{
+			"source":      testDir + "/nope.md",
+			"destination": testDir + "/out.txt",
+		})
+		if !strings.Contains(r.Response, "No such file") {
+			t.Errorf("convert_file nonexistent: expected No such file, got %q", r.Response)
+		}
+	})
+
+	t.Run("markdown to pdf with overwrite", func(t *testing.T) {
+		runCommand(t, "write_file", map[string]any{
+			"path":         testDir + "/binover.md",
+			"content_text": "# Binary Overwrite\n",
+		})
+		// First conversion.
+		runCommand(t, "convert_file", map[string]any{
+			"source":      testDir + "/binover.md",
+			"destination": testDir + "/binover.pdf",
+		})
+		// Second conversion with overwrite.
+		r := runCommand(t, "convert_file", map[string]any{
+			"source":      testDir + "/binover.md",
+			"destination": testDir + "/binover.pdf",
+			"overwrite":   true,
+		})
+		if r.Response != "" {
+			t.Errorf("convert_file binary overwrite: expected empty, got %q", r.Response)
+		}
+	})
+}
+
+func TestHTTPCommands_ConvertFileHTMLToTxt(t *testing.T) {
+	ts := time.Now().UnixNano()
+	testDir := fmt.Sprintf("/convert-html-%d", ts)
+	runCommand(t, "mkdir", map[string]any{"path": testDir})
+	defer runCommand(t, "rm", map[string]any{"path": testDir, "recursive": true})
+
+	// HTML input document.
+	runCommand(t, "write_file", map[string]any{
+		"path":         testDir + "/page.html",
+		"content_text": "<html><body><h1>Hello</h1><p>World</p></body></html>",
+	})
+
+	r := runCommand(t, "convert_file", map[string]any{
+		"source":      testDir + "/page.html",
+		"destination": testDir + "/page.txt",
+	})
+	if r.Response != "" {
+		t.Errorf("convert_file html→txt: expected empty response, got %q", r.Response)
+	}
+
+	// Verify text output.
+	r2 := runCommand(t, "read_file", map[string]any{"path": testDir + "/page.txt"})
+	if !strings.Contains(r2.Response, "Hello") {
+		t.Errorf("convert_file html→txt: expected 'Hello' in output, got %q", r2.Response)
+	}
+}
+
+func TestHTTPCommands_WriteFileBinaryContent(t *testing.T) {
+	ts := time.Now().UnixNano()
+	testDir := fmt.Sprintf("/api-binary-write-%d", ts)
+	runCommand(t, "mkdir", map[string]any{"path": testDir})
+	defer runCommand(t, "rm", map[string]any{"path": testDir, "recursive": true})
+
+	// Write file via content_binary (base64-encoded).
+	r := runCommand(t, "write_file", map[string]any{
+		"path":           testDir + "/bin.dat",
+		"content_binary": "aGVsbG8gYmluYXJ5IHdvcmxk", // "hello binary world"
+	})
+	if r.Response != "" {
+		t.Errorf("write_file binary: expected empty response, got %q", r.Response)
+	}
+
+	// Read back via binary endpoint.
+	resp, err := httpClient().Get(apiBaseURL() + "/v1/filesystem/binary?path=" + testDir + "/bin.dat")
+	if err != nil {
+		t.Fatalf("binary GET: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("binary GET: status %d", resp.StatusCode)
+	}
+}
+
+func TestHTTPCommands_ConvertFileOverwriteDirectory(t *testing.T) {
+	ts := time.Now().UnixNano()
+	testDir := fmt.Sprintf("/convert-ovrwr-%d", ts)
+	runCommand(t, "mkdir", map[string]any{"path": testDir})
+	defer runCommand(t, "rm", map[string]any{"path": testDir, "recursive": true})
+
+	// Create source markdown file
+	srcFile := testDir + "/src.md"
+	runCommand(t, "write_file", map[string]any{
+		"path":         srcFile,
+		"content_text": "# Test\n",
+	})
+
+	// Create a directory as the destination (not a file)
+	dstDir := testDir + "/output.txt"
+	runCommand(t, "mkdir", map[string]any{"path": dstDir})
+
+	// Convert with overwrite=false should fail because destination is a directory
+	r := runCommand(t, "convert_file", map[string]any{
+		"source":      srcFile,
+		"destination": dstDir,
+	})
+	if !strings.Contains(r.Response, "cannot overwrite directory") {
+		t.Errorf("convert_file on existing dir: expected 'cannot overwrite directory', got %q", r.Response)
+	}
+
+	// Convert with overwrite=true should fail because destination is a directory
+	r2 := runCommand(t, "convert_file", map[string]any{
+		"source":      srcFile,
+		"destination": dstDir,
+		"overwrite":   true,
+	})
+	if !strings.Contains(r2.Response, "cannot overwrite directory") {
+		t.Errorf("convert_file overwrite on dir: expected 'cannot overwrite directory', got %q", r2.Response)
+	}
+}
+
+func TestHTTPCommands_GlobDoubleStar(t *testing.T) {
+	ts := time.Now().UnixNano()
+	testDir := fmt.Sprintf("/glob-dstar-%d", ts)
+	runCommand(t, "mkdir", map[string]any{"path": testDir})
+	defer runCommand(t, "rm", map[string]any{"path": testDir, "recursive": true})
+
+	runCommand(t, "mkdir", map[string]any{"path": testDir + "/a", "parents": true})
+	runCommand(t, "mkdir", map[string]any{"path": testDir + "/a/b", "parents": true})
+	runCommand(t, "mkdir", map[string]any{"path": testDir + "/a/b/c", "parents": true})
+	runCommand(t, "write_file", map[string]any{
+		"path": testDir + "/a/b/c/deep.txt", "content_text": "deep",
+	})
+
+	// Glob with ** pattern — should find deep.txt
+	r := runCommand(t, "glob", map[string]any{
+		"pattern": testDir + "/**/*.txt",
+	})
+	if !strings.Contains(r.Response, "deep.txt") {
+		t.Errorf("glob **: expected deep.txt in output, got %q", r.Response)
+	}
+}
+
+func TestHTTPCommands_MkdirExistingPath(t *testing.T) {
+	ts := time.Now().UnixNano()
+	testDir := fmt.Sprintf("/mkdir-dup-%d", ts)
+
+	// Create a regular file
+	runCommand(t, "write_file", map[string]any{
+		"path": testDir + ".txt", "content_text": "hello",
+	})
+	defer runCommand(t, "rm", map[string]any{"path": testDir + ".txt"})
+
+	// Try mkdir on the existing file path — should fail
+	r := runCommand(t, "mkdir", map[string]any{"path": testDir + ".txt"})
+	if !strings.Contains(r.Response, "File exists") {
+		t.Errorf("mkdir on existing file: expected 'File exists', got %q", r.Response)
+	}
+}
+
+func TestHTTPCommands_WriteFileOverwriteBinary(t *testing.T) {
+	ts := time.Now().UnixNano()
+	testDir := fmt.Sprintf("/write-bin-ovr-%d", ts)
+	runCommand(t, "mkdir", map[string]any{"path": testDir})
+	defer runCommand(t, "rm", map[string]any{"path": testDir, "recursive": true})
+
+	// Write binary file
+	runCommand(t, "write_file", map[string]any{
+		"path":           testDir + "/b1.dat",
+		"content_binary": "dGVzdDE=", // "test1"
+	})
+
+	// Overwrite binary file
+	r := runCommand(t, "write_file", map[string]any{
+		"path":           testDir + "/b1.dat",
+		"content_binary": "dGVzdDI=", // "test2"
+		"overwrite":      true,
+	})
+	if r.Response != "" {
+		t.Errorf("write_file binary overwrite: expected empty, got %q", r.Response)
+	}
+}
+
+func TestHTTPCommands_ConvertUnsupportedFormat(t *testing.T) {
+	ts := time.Now().UnixNano()
+	testDir := fmt.Sprintf("/convert-unsup-%d", ts)
+	runCommand(t, "mkdir", map[string]any{"path": testDir})
+	defer runCommand(t, "rm", map[string]any{"path": testDir, "recursive": true})
+
+	runCommand(t, "write_file", map[string]any{
+		"path": testDir + "/src.md", "content_text": "# test",
+	})
+
+	// md→exe is unsupported target format
+	r := runCommand(t, "convert_file", map[string]any{
+		"source": testDir + "/src.md", "destination": testDir + "/out.exe",
+	})
+	if !strings.Contains(r.Response, "unsupported") {
+		t.Errorf("convert_file md→exe: expected unsupported, got %q", r.Response)
+	}
+}
+
+
+func TestHTTPCommands_GrepFileDirect(t *testing.T) {
+	ts := time.Now().UnixNano()
+	testDir := fmt.Sprintf("/grep-file-%d", ts)
+	runCommand(t, "mkdir", map[string]any{"path": testDir})
+	defer runCommand(t, "rm", map[string]any{"path": testDir, "recursive": true})
+
+	runCommand(t, "write_file", map[string]any{
+		"path": testDir + "/target.txt", "content_text": "hello world\nhello again\nbye\n",
+	})
+
+	// Grep on a file directly (not a directory).
+	r := runCommand(t, "grep", map[string]any{
+		"pattern": "hello",
+		"path":    testDir + "/target.txt",
+	})
+	if !strings.Contains(r.Response, "hello world") {
+		t.Errorf("grep file: expected 'hello world', got %q", r.Response)
+	}
+}
+
+func TestHTTPCommands_GetFileMetadataBinary(t *testing.T) {
+	ts := time.Now().UnixNano()
+	testDir := fmt.Sprintf("/meta-bin-%d", ts)
+	runCommand(t, "mkdir", map[string]any{"path": testDir})
+	defer runCommand(t, "rm", map[string]any{"path": testDir, "recursive": true})
+
+	// Create binary file.
+	runCommand(t, "write_file", map[string]any{
+		"path":           testDir + "/bin.png",
+		"content_binary": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk",
+	})
+
+	// Get metadata on binary file.
+	r := runCommand(t, "get_file_metadata", map[string]any{
+		"path": testDir + "/bin.png",
+	})
+	if !strings.Contains(r.Response, "bin.png") {
+		t.Errorf("get_file_metadata binary: expected path, got %q", r.Response)
+	}
+}

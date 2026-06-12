@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/domain"
@@ -214,5 +215,68 @@ func TestPostgresTx_MoveSubtree_DeepOwnDescendant(t *testing.T) {
 	err := tx.MoveSubtree(context.Background(), "/a", "/a/b/c")
 	if err == nil {
 		t.Fatal("expected deep descendant rejection in tx")
+	}
+}
+
+func TestPostgresTx_ListDescendantsBounded(t *testing.T) {
+	t.Parallel()
+	q := &fakeQuerier{
+		queryRows: [][][]any{
+			{
+				{"uuid-1", "pid", "f1", "/a/f1", "root.s_61.s_6631", "file", "", nil, int64(0), "text/plain", nil, testTime, testTime},
+			},
+		},
+	}
+	tx := &postgresTx{q: q}
+
+	nodes, truncated, err := tx.ListDescendantsBounded(context.Background(), "/a", 10)
+	if err != nil {
+		t.Fatalf("tx.ListDescendantsBounded failed: %v", err)
+	}
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(nodes))
+	}
+	if truncated {
+		t.Fatal("expected truncated=false")
+	}
+}
+
+func TestPostgresTx_Create_InvalidPath(t *testing.T) {
+	t.Parallel()
+	tx := &postgresTx{q: &fakeQuerier{}}
+	// Empty path should fail validation.
+	err := tx.Create(context.Background(), newNode("", domain.KindFile))
+	if err == nil {
+		t.Fatal("expected error for empty path in tx.Create")
+	}
+}
+
+func TestPostgresTx_Delete_EmptyPath(t *testing.T) {
+	t.Parallel()
+	tx := &postgresTx{q: &fakeQuerier{}}
+	err := tx.Delete(context.Background(), "")
+	if err == nil {
+		t.Fatal("expected error for empty path in tx.Delete")
+	}
+}
+
+func TestPostgresTx_LockScope_InvalidPath(t *testing.T) {
+	t.Parallel()
+	tx := &postgresTx{q: &fakeQuerier{}}
+	err := tx.LockScope(context.Background(), "")
+	if err == nil {
+		t.Fatal("expected error for invalid path in tx.LockScope")
+	}
+}
+
+func TestPostgresTx_MoveSubtree_LockError(t *testing.T) {
+	t.Parallel()
+	q := &fakeQuerier{
+		execErrs: []error{fmt.Errorf("lock error")},
+	}
+	tx := &postgresTx{q: q}
+	err := tx.MoveSubtree(context.Background(), "/a", "/b")
+	if err == nil {
+		t.Fatal("expected lock error in tx.MoveSubtree")
 	}
 }

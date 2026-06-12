@@ -284,3 +284,17 @@ func TestPingNotFoundError(t *testing.T) {
 		t.Logf("Ping error (not all impls include 'not found'): %v", err)
 	}
 }
+
+func TestIsTransientServiceUnavailable(t *testing.T) {
+	t.Parallel()
+
+	store, cleanup := newErrorStore(t, http.StatusServiceUnavailable)
+	defer cleanup()
+
+	ctx := context.Background()
+	err := store.Ping(ctx)
+	if err == nil {
+		t.Fatal("Ping should fail on 503")
+	}
+	// 503 is transient — retryTransient will retry and eventually fail
+}

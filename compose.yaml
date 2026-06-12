@@ -1,14 +1,17 @@
 # compose.yaml — fully bootable local development stack
-# All services run by default: postgres, blob-storage, blob-storage-init, migrate, api.
+# All services run by default: postgres, blob-storage, blob-storage-init, migrate, converter, api.
 #   docker compose up --build            # start full stack
 #   docker compose --profile app up      # no-op (profile kept for backward compat)
 #   docker compose config                # validate / inspect merged config
 # Host access: API bound to 127.0.0.1:8080 (loopback only).
-# Postgres and blob-storage are internal-only by default — see compose.override.yaml.example.
+# Postgres, blob-storage, and converter are internal-only by default — see compose.override.yaml.example.
 
 networks:
   vfs-net:
     driver: bridge
+  converter-net:
+    driver: bridge
+    internal: true
 
 volumes:
   postgres_data:
@@ -149,10 +152,53 @@ services:
       plan: plan-1-bootstrap
       service: blob-storage-init
 
+  # ── converter ──────────────────────────────────────────────────────────
+  # Internal sidecar for document conversion (pandoc, ffmpeg, typst).
+  # Isolated on dedicated converter-net with no data-service reachability.
+  # No host ports published and no external egress — converter is reachable
+  # only by the API via the internal converter-net bridge.
+  # The API calls it at http://converter:8080. Resource limits are higher
+  # than the API to accommodate conversion workloads.
+  # healthcheck uses /readyz to verify pandoc, ffmpeg, and typst are on PATH.
+  converter:
+    build:
+      context: .
+      target: converter
+    container_name: vfs-converter
+    hostname: converter
+    user: "65534:65534"
+    environment:
+      HTTP_PORT: "8080"
+    networks:
+      - converter-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:8080/readyz | grep -qF '\"status\":\"ready\"' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.0"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256M
+    labels:
+      plan: plan-1-bootstrap
+      service: converter
+
   # ── api ──────────────────────────────────────────────────────────────────
   # Builds from Dockerfile target "api". Bound to 127.0.0.1:8080 so the host
-  # can reach it for local development. Postgres and blob-storage remain
-  # internal-only — no host ports published.
+  # can reach it for local development.
+  # Connected to both vfs-net (postgres, blob-storage) and converter-net
+  # (converter sidecar). Converter is isolated from data services.
   api:
     build:
       context: .
@@ -170,15 +216,19 @@ services:
       S3_BUCKET: vfs-blobs
       S3_REGION: us-east-1
       S3_USE_PATH_STYLE: "true"
+      CONVERTER_URL: http://converter:8080
     ports:
       - "127.0.0.1:8080:8080"
     networks:
       - vfs-net
+      - converter-net
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      converter:
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://localhost:8080/readyz | grep -qF '\"status\":\"ready\"' || exit 1"]

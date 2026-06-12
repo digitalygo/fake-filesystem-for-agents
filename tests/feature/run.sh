@@ -178,7 +178,7 @@ echo ""
 echo "--- starting API + migrate (auto-depends) ---"
 # docker compose up -d api auto-runs migrate first because api depends_on
 # migrate with condition: service_completed_successfully.
-docker compose -f "${COMPOSE_FILE}" up -d api 2>&1 | sed 's/^/  /'
+docker compose -f "${COMPOSE_FILE}" up -d --build api 2>&1 | sed 's/^/  /'
 API_UP_RC=$?
 if [ "${API_UP_RC}" -eq 0 ]; then
   pass "API + migrate started"
@@ -224,8 +224,8 @@ fi
 echo ""
 echo "--- Go feature tests ---"
 COMPOSE_NETWORK=$(docker inspect vfs-postgres --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}' 2>/dev/null || echo "")
-BLOB_IP=$(docker inspect vfs-blob-storage --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 2>/dev/null || echo "")
-API_IP=$(docker inspect vfs-api --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 2>/dev/null || echo "")
+BLOB_IP=$(docker inspect vfs-blob-storage --format '{{(index .NetworkSettings.Networks "'"${COMPOSE_NETWORK}"'").IPAddress}}' 2>/dev/null)
+API_IP=$(docker inspect vfs-api --format '{{(index .NetworkSettings.Networks "'"${COMPOSE_NETWORK}"'").IPAddress}}' 2>/dev/null)
 GO_FEATURE_RC=0
 docker run --rm \
   --user "$(id -u):$(id -g)" \

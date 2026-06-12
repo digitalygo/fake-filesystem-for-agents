@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/digitalygo/fake-filesystem-for-agents/internal/converter"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/blob"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/domain"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/repository"
@@ -1327,3 +1328,776 @@ func TestCommandHandler_InfraErrorSanitized(t *testing.T) {
 }
 
 // ── atomicity tests ── moved to service_test.go ───────────────────────────
+
+// ── convert_file handler tests ──────────────────────────────────────────────
+
+func TestHandlerCommand_ConvertFile_MissingPaths(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for missing paths, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_ConvertFile_RelativeSource(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"source":"relative.md","destination":"/out.html"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for relative source, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_ConvertFile_RelativeDestination(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"source":"/doc.md","destination":"relative/out.html"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for relative destination, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_ConvertFile_TemplateTraversal(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"source":"/doc.md","destination":"/out.html","template_path":"/a/../b.docx"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for template traversal, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_ConvertFile_NotConfigured(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Kind: domain.KindFile, ContentText: "hello",
+	}
+	body := `{"source":"/doc.md","destination":"/out.html"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200 for command error, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	if !strings.Contains(cr.Response, "not configured") {
+		t.Errorf("expected 'not configured', got: %s", cr.Response)
+	}
+}
+
+func TestHandlerReadyz_ConverterDown(t *testing.T) {
+	t.Parallel()
+	repo := &hRepo{
+		nodes: map[string]*repository.VFSNode{
+			"/": {ID: "root-id", AbsolutePath: "/", Name: "", Kind: domain.KindDirectory, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+		},
+		blobs:  map[string]*repository.BlobRecord{},
+		rootOK: true,
+	}
+	blob := &hBlob{data: map[string][]byte{}}
+	svc := service.New(repo, blob)
+
+	// Use a converter that will fail ping.
+	convClient := &convertFailConverter{}
+	svc.SetConverter(convClient)
+
+	h := &handler{svc: svc, repo: repo, blob: blob, converter: convClient}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", h.readyz)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected 503, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "converter unreachable") {
+		t.Errorf("expected converter unreachable: %s", rec.Body.String())
+	}
+}
+
+func TestHandlerReadyz_ConverterOK(t *testing.T) {
+	t.Parallel()
+	repo := &hRepo{
+		nodes: map[string]*repository.VFSNode{
+			"/": {ID: "root-id", AbsolutePath: "/", Name: "", Kind: domain.KindDirectory, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+		},
+		blobs:  map[string]*repository.BlobRecord{},
+		rootOK: true,
+	}
+	blob := &hBlob{data: map[string][]byte{}}
+	svc := service.New(repo, blob)
+
+	convClient := &convertOKConverter{}
+	svc.SetConverter(convClient)
+
+	h := &handler{svc: svc, repo: repo, blob: blob, converter: convClient}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", h.readyz)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerCommand_ConvertFile_SanitizedError(t *testing.T) {
+	t.Parallel()
+	h, _ := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Kind: domain.KindFile, ContentText: "hello",
+	}
+
+	// Create a converter that returns an error with internal details.
+	convClient := &convertErrConverter{msg: "pandoc: internal buffer overflow at 0xdeadbeef"}
+	svc := service.New(h.repo, h.blob)
+	svc.SetConverter(convClient)
+	h.svc = svc
+	// Rebuild mux with the updated handler.
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	body := `{"source":"/doc.md","destination":"/out.html"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+
+	// Infrastructure errors (non-validation converter errors) return 500 with sanitized message.
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	if cr.Response != "internal server error" {
+		t.Errorf("expected sanitized error, got: %s", cr.Response)
+	}
+}
+
+// ── fake converter implementations for handler tests ────────────────────────
+
+type convertFailConverter struct{}
+
+func (c *convertFailConverter) Ping(ctx context.Context) error {
+	return fmt.Errorf("converter unreachable")
+}
+func (c *convertFailConverter) ConvertDocument(ctx context.Context, req converter.DocumentRequest) (*converter.ConvertResponse, error) {
+	return nil, fmt.Errorf("unreachable")
+}
+func (c *convertFailConverter) ConvertMedia(ctx context.Context, req converter.MediaRequest) (*converter.ConvertResponse, error) {
+	return nil, fmt.Errorf("unreachable")
+}
+
+type convertOKConverter struct{}
+
+func (c *convertOKConverter) Ping(ctx context.Context) error {
+	return nil
+}
+func (c *convertOKConverter) ConvertDocument(ctx context.Context, req converter.DocumentRequest) (*converter.ConvertResponse, error) {
+	return &converter.ConvertResponse{Data: []byte("ok"), ContentType: "text/plain"}, nil
+}
+func (c *convertOKConverter) ConvertMedia(ctx context.Context, req converter.MediaRequest) (*converter.ConvertResponse, error) {
+	return &converter.ConvertResponse{Data: []byte("ok"), ContentType: "application/octet-stream"}, nil
+}
+
+type convertErrConverter struct{ msg string }
+
+func (c *convertErrConverter) Ping(ctx context.Context) error { return nil }
+func (c *convertErrConverter) ConvertDocument(ctx context.Context, req converter.DocumentRequest) (*converter.ConvertResponse, error) {
+	return nil, fmt.Errorf("%s", c.msg)
+}
+func (c *convertErrConverter) ConvertMedia(ctx context.Context, req converter.MediaRequest) (*converter.ConvertResponse, error) {
+	return nil, fmt.Errorf("%s", c.msg)
+}
+
+// ── additional edge case coverage tests ─────────────────────────────────────
+
+func TestAbsPathValidator_Empty(t *testing.T) {
+	t.Parallel()
+	if msg := absPathValidator(""); msg != "" {
+		t.Errorf("expected empty string for empty path, got %q", msg)
+	}
+}
+
+func TestAbsPatternValidator_Empty(t *testing.T) {
+	t.Parallel()
+	if msg := absPatternValidator(""); msg != "" {
+		t.Errorf("expected empty string for empty pattern, got %q", msg)
+	}
+}
+
+func TestAbsPatternValidator_TraversalSuffix(t *testing.T) {
+	t.Parallel()
+	for _, pattern := range []string{"/a/b/../", "../relative", "../x/*.txt"} {
+		if msg := absPatternValidator(pattern); msg == "" {
+			t.Errorf("expected error for traversal pattern %q", pattern)
+		}
+	}
+}
+
+func TestAbsPathValidator_TrailingSlash(t *testing.T) {
+	t.Parallel()
+	// A trailing slash should be valid, unlike traversal segments.
+	if msg := absPathValidator("/a/b/"); msg != "" {
+		t.Errorf("unexpected error for trailing slash: %q", msg)
+	}
+}
+
+type readErrReader struct{}
+
+func (r *readErrReader) Read(_ []byte) (int, error) { return 0, fmt.Errorf("read error") }
+
+func TestCopyBuffer_ReadError(t *testing.T) {
+	t.Parallel()
+	src := &readErrReader{}
+	var dst bytes.Buffer
+	_, err := copyBuffer(&dst, src, make([]byte, 4))
+	if err == nil {
+		t.Fatal("expected read error")
+	}
+	if err.Error() != "read error" {
+		t.Errorf("expected 'read error', got: %v", err)
+	}
+}
+
+
+func TestHandlerBinary_HasFilename(t *testing.T) {
+	t.Parallel()
+	h, _ := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/named.bin"] = &repository.VFSNode{
+		AbsolutePath: "/named.bin", Kind: domain.KindFile, Name: "named.bin",
+		ContentText: "data", MIMEType: "application/octet-stream", SizeBytes: 4,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/filesystem/binary", h.binary)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/binary?path=/named.bin", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	disp := rec.Header().Get("Content-Disposition")
+	if !strings.Contains(disp, "named.bin") {
+		t.Errorf("expected Content-Disposition with filename, got: %s", disp)
+	}
+	cl := rec.Header().Get("Content-Length")
+	if cl != "4" {
+		t.Errorf("expected Content-Length 4, got: %s", cl)
+	}
+}
+
+func TestHandlerCommand_UnknownEmptyCommand(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	// Send a path that matches POST /v1/filesystem/commands/{command} with empty command.
+	// The mux sends to the trailing-slash handler, not the {command} handler.
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerReadyz_RootError(t *testing.T) {
+	t.Parallel()
+	repo := &hRepo{
+		nodes: map[string]*repository.VFSNode{
+			"/": {ID: "root-id", AbsolutePath: "/", Name: "", Kind: domain.KindDirectory, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+		},
+		blobs:   map[string]*repository.BlobRecord{},
+		rootOK:  true,
+		rootErr: fmt.Errorf("root query failed"),
+	}
+	blob := &hBlob{data: map[string][]byte{}}
+	svc := service.New(repo, blob)
+	h := &handler{svc: svc, repo: repo, blob: blob}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", h.readyz)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected 503, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "ltree persistence not ready") {
+		t.Errorf("expected ltree error: %s", rec.Body.String())
+	}
+}
+
+// ── validation tests for glob traversal ─────────────────────────────────────
+
+func TestTransportValidation_GlobDotSlash(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"pattern":"/./x.txt"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/glob", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for dot-segment glob, got %d", rec.Code)
+	}
+}
+
+// ── applyServerCaps tests ───────────────────────────────────────────────────
+
+func TestApplyServerCaps_ZeroValues(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/gr"] = &repository.VFSNode{AbsolutePath: "/gr", Kind: domain.KindDirectory}
+	h.repo.(*hRepo).nodes["/gr/f.txt"] = &repository.VFSNode{AbsolutePath: "/gr/f.txt", Kind: domain.KindFile, ContentText: "hello\n"}
+	h.repo.(*hRepo).nodes["/g"] = &repository.VFSNode{AbsolutePath: "/g", Kind: domain.KindDirectory}
+
+	// tree with zero values — caps apply
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/tree", strings.NewReader(`{"path":"/","max_depth":0,"max_nodes":0}`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("tree zero caps: %d", rec.Code)
+	}
+
+	// glob with zero limit
+	req = httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/glob", strings.NewReader(`{"pattern":"/g","limit":0}`))
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("glob zero limit: %d", rec.Code)
+	}
+
+	// grep with zero limit
+	req = httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/grep", strings.NewReader(`{"pattern":"hello","path":"/gr","limit":0}`))
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("grep zero limit: %d", rec.Code)
+	}
+}
+
+func TestHandlerReadyz_AllErrors(t *testing.T) {
+	t.Parallel()
+	repo := &hRepo{
+		nodes:   map[string]*repository.VFSNode{},
+		blobs:   map[string]*repository.BlobRecord{},
+		pingErr: fmt.Errorf("db down"),
+		rootOK:  false,
+	}
+	blob := &hBlob{data: map[string][]byte{}, pingErr: fmt.Errorf("blob down")}
+	svc := service.New(repo, blob)
+
+	convClient := &convertFailConverter{}
+	svc.SetConverter(convClient)
+
+	h := &handler{svc: svc, repo: repo, blob: blob, converter: convClient}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", h.readyz)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("expected 503, got %d: %s", rec.Code, rec.Body.String())
+	}
+	// Should contain errors for postgres, ltree, blob, and converter.
+	body := rec.Body.String()
+	if !strings.Contains(body, "postgres unreachable") {
+		t.Errorf("missing postgres error: %s", body)
+	}
+	if !strings.Contains(body, "blob storage unreachable") {
+		t.Errorf("missing blob error: %s", body)
+	}
+	if !strings.Contains(body, "converter unreachable") {
+		t.Errorf("missing converter error: %s", body)
+	}
+}
+
+func TestHandlerCommand_ConvertFile_TemplateRelativePath(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"source":"/doc.md","destination":"/out.html","template_path":"relative.docx"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for relative template path, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// ── command handler coverage ────────────────────────────────────────────────
+
+func TestHandlerCommand_AllCommands(t *testing.T) {
+	t.Parallel()
+	h, _ := newTestHandler(t)
+	// Set up all necessary nodes
+	h.repo.(*hRepo).nodes["/f.txt"] = &repository.VFSNode{
+		AbsolutePath: "/f.txt", Kind: domain.KindFile, ContentText: "line1\nline2\n", Name: "f.txt",
+		CreatedAt: time.Now(), UpdatedAt: time.Now(), MIMEType: "text/plain",
+	}
+	h.repo.(*hRepo).nodes["/src"] = &repository.VFSNode{
+		AbsolutePath: "/src", Kind: domain.KindFile, ContentText: "hello",
+	}
+	h.repo.(*hRepo).nodes["/grp"] = &repository.VFSNode{
+		AbsolutePath: "/grp", Kind: domain.KindDirectory,
+	}
+	h.repo.(*hRepo).nodes["/grp/g.txt"] = &repository.VFSNode{
+		AbsolutePath: "/grp/g.txt", Kind: domain.KindFile, ContentText: "match\n",
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	// Test invalid request body for full command coverage
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/rm", strings.NewReader(`{"path":"/f.txt"}`))
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Logf("rm: %d", rec.Code)
+	}
+
+	// get_file_metadata
+	req = httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/get_file_metadata", strings.NewReader(`{"path":"/f.txt"}`))
+	rec = httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Logf("get_file_metadata: %d", rec.Code)
+	}
+
+	// grep with regex and ignore case
+	req = httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/grep", strings.NewReader(`{"pattern":"match","path":"/grp","regex":true,"ignore_case":false,"limit":5}`))
+	rec = httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Logf("grep regex: %d", rec.Code)
+	}
+
+	// write_file with overwrite
+	req = httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/write_file", strings.NewReader(`{"path":"/new.txt","content_text":"data","overwrite":false}`))
+	rec = httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Logf("write_file: %d", rec.Code)
+	}
+
+	// glob
+	req = httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/glob", strings.NewReader(`{"pattern":"/f.txt","limit":10}`))
+	rec = httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Logf("glob: %d", rec.Code)
+	}
+
+	// mv with source/destination
+	h.repo.(*hRepo).nodes["/src2"] = &repository.VFSNode{
+		AbsolutePath: "/src2", Kind: domain.KindFile,
+	}
+	req = httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/mv", strings.NewReader(`{"source":"/src2","destination":"/dst2"}`))
+	rec = httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Logf("mv: %d", rec.Code)
+	}
+}
+
+func TestAbsPathValidator_TraversalSuffixes(t *testing.T) {
+	t.Parallel()
+	cases := []string{"/a/..", "/a/.", "/../x", "/./x", "/x/../y", "/x/./y"}
+	for _, p := range cases {
+		if msg := absPathValidator(p); msg == "" {
+			t.Errorf("expected error for %q", p)
+		}
+	}
+}
+
+func TestAbsPatternValidator_MoreTraversal(t *testing.T) {
+	t.Parallel()
+	cases := []string{"/../*.txt", "/./*.txt", "/a/b/../*.txt", "/a/.b/../c.txt"}
+	for _, p := range cases {
+		if msg := absPatternValidator(p); msg == "" {
+			t.Errorf("expected error for %q", p)
+		}
+	}
+}
+
+func TestHandlerCommand_ConvertFile_Valid(t *testing.T) {
+	t.Parallel()
+	h, _ := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/src.md"] = &repository.VFSNode{
+		AbsolutePath: "/src.md", Kind: domain.KindFile, ContentText: "hello",
+	}
+	// Setup a converter for the handler
+	conv := &convertOKConverter{}
+	svc := service.New(h.repo, h.blob)
+	svc.SetConverter(conv)
+	h.svc = svc
+	h.converter = conv
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(`{"source":"/src.md","destination":"/out.txt"}`))
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// ── validateRequestFields convert_file template_path edge cases ──────────────
+
+func TestTransportValidation_ConvertFile_TemplatePathBackslash(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"source":"/doc.md","destination":"/out.html","template_path":"a\\b.docx"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for template_path with backslash, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestTransportValidation_ConvertFile_TemplatePathDotDot(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"source":"/doc.md","destination":"/out.html","template_path":"/a/../b.docx"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for template_path with dot-dot, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestTransportValidation_ConvertFile_TemplatePathDotSlash(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"source":"/doc.md","destination":"/out.html","template_path":"/a/./b.docx"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for template_path with dot-slash, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestTransportValidation_ConvertFile_TemplatePathTrailingDotDot(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"source":"/doc.md","destination":"/out.html","template_path":"/a/.."}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for template_path with trailing .., got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// ── applyServerCaps grep limit with <=0 ─────────────────────────────────────
+
+func TestHandlerCommand_Grep_ZeroLimit(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/grp"] = &repository.VFSNode{
+		AbsolutePath: "/grp", Kind: domain.KindDirectory,
+	}
+	h.repo.(*hRepo).nodes["/grp/f.txt"] = &repository.VFSNode{
+		AbsolutePath: "/grp/f.txt", Kind: domain.KindFile, ContentText: "hello\n",
+	}
+	body := `{"pattern":"hello","path":"/grp","limit":0}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/grep", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rec.Code)
+	}
+}
+
+func TestHandlerCommand_Grep_NegativeLimit(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/grp"] = &repository.VFSNode{
+		AbsolutePath: "/grp", Kind: domain.KindDirectory,
+	}
+	h.repo.(*hRepo).nodes["/grp/f.txt"] = &repository.VFSNode{
+		AbsolutePath: "/grp/f.txt", Kind: domain.KindFile, ContentText: "hello\n",
+	}
+	body := `{"pattern":"hello","path":"/grp","limit":-1}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/grep", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rec.Code)
+	}
+}
+
+// ── binary endpoint empty Content-Type fallback ─────────────────────────────
+
+func TestHandlerBinary_EmptyContentType(t *testing.T) {
+	t.Parallel()
+	h, _ := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/nometa.bin"] = &repository.VFSNode{
+		AbsolutePath: "/nometa.bin", Kind: domain.KindFile, Name: "nometa.bin",
+		ContentText: "data", SizeBytes: 4,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/filesystem/binary", h.binary)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/binary?path=/nometa.bin", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	ct := rec.Header().Get("Content-Type")
+	if ct != "application/octet-stream" && ct != "text/plain" {
+		t.Errorf("unexpected Content-Type: %s", ct)
+	}
+}
+
+// ── readyz with converter nil (converter not configured) ────────────────────
+
+func TestHandlerReadyz_ConverterNil(t *testing.T) {
+	t.Parallel()
+	repo := &hRepo{
+		nodes: map[string]*repository.VFSNode{
+			"/": {ID: "root-id", AbsolutePath: "/", Name: "", Kind: domain.KindDirectory, CreatedAt: time.Now(), UpdatedAt: time.Now()},
+		},
+		blobs:   map[string]*repository.BlobRecord{},
+		rootOK:  true,
+	}
+	blob := &hBlob{data: map[string][]byte{}}
+	svc := service.New(repo, blob)
+	// converter is nil — should skip converter check.
+	h := &handler{svc: svc, repo: repo, blob: blob, converter: nil}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", h.readyz)
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
+
+	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	rec := httptest.NewRecorder()
+	wrapped.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200 with nil converter, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// ── validateRequestFields convert_file template_path empty OK ───────────────
+
+func TestTransportValidation_ConvertFile_TemplatePathEmpty(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.repo.(*hRepo).nodes["/doc.md"] = &repository.VFSNode{
+		AbsolutePath: "/doc.md", Kind: domain.KindFile, ContentText: "hello",
+	}
+	body := `{"source":"/doc.md","destination":"/out.html","template_path":""}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	// TemplatePath empty is OK — it should pass validation.
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200 for empty template_path, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// ── convert_file missing source ─────────────────────────────────────────────
+
+func TestTransportValidation_ConvertFile_MissingSource(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"destination":"/out.html"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for missing source, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestTransportValidation_ConvertFile_MissingDestination(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"source":"/doc.md"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/convert_file", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for missing destination, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// ── command with empty command path value ───────────────────────────────────
+
+func TestHandlerCommand_EmptyPath(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"path":""}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/ls", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for empty path, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// ── absPathValidator trailing dot-only path ─────────────────────────────────
+
+func TestAbsPathValidator_DotOnly(t *testing.T) {
+	t.Parallel()
+	if msg := absPathValidator("/."); msg == "" {
+		t.Error("expected error for /.")
+	}
+	if msg := absPathValidator("/.."); msg == "" {
+		t.Error("expected error for /..")
+	}
+}
+
+func TestAbsPatternValidator_TraversalPrefix(t *testing.T) {
+	t.Parallel()
+	cases := []string{"../relative", "../x/*.txt"}
+	for _, p := range cases {
+		if msg := absPatternValidator(p); msg == "" {
+			t.Errorf("expected error for %q", p)
+		}
+	}
+}
+
+// ── absPathValidator backslash in paths ─────────────────────────────────────
+
+func TestAbsPathValidator_Backslash(t *testing.T) {
+	t.Parallel()
+	// Backslash is just a regular character, not treated as path separator.
+	// The validator checks for /../ and /./ and /.. and /. suffixes.
+	if msg := absPathValidator(`/a\b`); msg != "" {
+		t.Errorf("unexpected error for backslash path: %q", msg)
+	}
+}

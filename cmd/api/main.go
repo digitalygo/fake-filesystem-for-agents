@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/digitalygo/fake-filesystem-for-agents/internal/converter"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/blob"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/config"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/db"
@@ -61,9 +62,14 @@ func run() int {
 
 	repo := repository.NewPostgres(pool)
 	svc := service.New(repo, store)
+	var convClient converter.Converter
+	if cfg.ConverterEndpoint != "" {
+		convClient = converter.NewHTTPClient(cfg.ConverterEndpoint)
+		svc.SetConverter(convClient)
+	}
 
 	mux := http.NewServeMux()
-	h := &handler{svc: svc, repo: repo, blob: store}
+	h := &handler{svc: svc, repo: repo, blob: store, converter: convClient}
 
 	// Operational endpoints.
 	mux.HandleFunc("GET /healthz", h.healthz)
@@ -108,9 +114,10 @@ func run() int {
 // ── handler ────────────────────────────────────────────────────────────────
 
 type handler struct {
-	svc  *service.Service
-	repo repository.Repository
-	blob blob.Store
+	svc       *service.Service
+	repo      repository.Repository
+	blob      blob.Store
+	converter converter.Converter
 }
 
 // ── operational endpoints ──────────────────────────────────────────────────
@@ -136,6 +143,11 @@ func (h *handler) readyz(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := h.blob.Ping(ctx); err != nil {
 		errs = append(errs, "blob storage unreachable")
+	}
+	if h.converter != nil {
+		if err := h.converter.Ping(ctx); err != nil {
+			errs = append(errs, "converter unreachable")
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -172,6 +184,20 @@ type CommandRequest struct {
 	ContentText   string `json:"content_text,omitempty"`
 	ContentBinary string `json:"content_binary,omitempty"`
 	Pattern       string `json:"pattern,omitempty"`
+	TemplatePath  string `json:"template_path,omitempty"`
+	VideoCodec    string `json:"video_codec,omitempty"`
+	AudioCodec    string `json:"audio_codec,omitempty"`
+	VideoBitrate  string `json:"video_bitrate,omitempty"`
+	AudioBitrate  string `json:"audio_bitrate,omitempty"`
+	Width         int    `json:"width,omitempty"`
+	Height        int    `json:"height,omitempty"`
+	FrameRate     int    `json:"frame_rate,omitempty"`
+	SampleRate    int    `json:"sample_rate,omitempty"`
+	Channels      int    `json:"channels,omitempty"`
+	Preset        string `json:"preset,omitempty"`
+	CRF           int    `json:"crf,omitempty"`
+	StartTime     string `json:"start_time,omitempty"`
+	Duration      string `json:"duration,omitempty"`
 	Regex         bool   `json:"regex,omitempty"`
 	IgnoreCase    bool   `json:"ignore_case,omitempty"`
 	IncludeGlob   string `json:"include_glob,omitempty"`
@@ -230,6 +256,26 @@ func (h *handler) command(w http.ResponseWriter, r *http.Request) {
 		result, err = h.svc.Grep(r.Context(), req.Pattern, req.Path, req.Regex, req.IgnoreCase, req.IncludeGlob, req.Limit)
 	case "get_file_metadata":
 		result, err = h.svc.GetFileMetadata(r.Context(), req.Path)
+	case "convert_file":
+		result, err = h.svc.ConvertFile(r.Context(), service.ConvertFileParams{
+			Source:       req.Source,
+			Destination:  req.Destination,
+			TemplatePath: req.TemplatePath,
+			Overwrite:    req.Overwrite,
+			VideoCodec:   req.VideoCodec,
+			AudioCodec:   req.AudioCodec,
+			VideoBitrate: req.VideoBitrate,
+			AudioBitrate: req.AudioBitrate,
+			Width:        req.Width,
+			Height:       req.Height,
+			FrameRate:    req.FrameRate,
+			SampleRate:   req.SampleRate,
+			Channels:     req.Channels,
+			Preset:       req.Preset,
+			CRF:          req.CRF,
+			StartTime:    req.StartTime,
+			Duration:     req.Duration,
+		})
 	default:
 		writeJSON(w, http.StatusBadRequest, service.CommandResult{Response: "unknown command: " + cmd})
 		return
@@ -439,6 +485,18 @@ func validateRequestFields(req *CommandRequest, cmd string) error {
 	case "tree":
 		if msg := absPathValidatorRequired(req.Path, "path"); msg != "" {
 			return errors.New(msg)
+		}
+	case "convert_file":
+		if msg := absPathValidatorRequired(req.Source, "source"); msg != "" {
+			return errors.New(msg)
+		}
+		if msg := absPathValidatorRequired(req.Destination, "destination"); msg != "" {
+			return errors.New(msg)
+		}
+		if req.TemplatePath != "" {
+			if msg := absPathValidator(req.TemplatePath); msg != "" {
+				return errors.New(msg)
+			}
 		}
 	}
 	return nil

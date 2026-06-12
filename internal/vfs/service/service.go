@@ -5,23 +5,30 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 
+	"github.com/digitalygo/fake-filesystem-for-agents/internal/converter"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/blob"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/path"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/domain"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/repository"
 )
 
+// Converter is the conversion client interface, defined locally for clarity.
+type Converter = converter.Converter
+
 // Service orchestrates virtual filesystem commands.
 type Service struct {
-	repo repository.Repository
-	blob blob.Store
+	converter Converter
+	repo      repository.Repository
+	blob      blob.Store
 }
 
 // New creates a Service backed by the given repository and blob store.
@@ -30,6 +37,15 @@ func New(repo repository.Repository, blob blob.Store) *Service {
 		repo: repo,
 		blob: blob,
 	}
+}
+
+// SetConverter injects the conversion client. If nil, conversion commands fail.
+func (s *Service) SetConverter(c Converter) {
+	s.converter = c
+}
+
+func (s *Service) converterClient() Converter {
+	return s.converter
 }
 
 // CommandError represents a command-level failure that should be returned
@@ -1119,6 +1135,17 @@ func sortScopes(paths ...string) []string {
 	return result
 }
 
+// ancestorScopes returns the full ancestor scope for a path, including the
+// path itself and its direct parent. This matches createLocked's internal
+// lock order (path + all ancestors) to prevent lock-ordering deadlocks.
+func ancestorScopes(p, parent string) []string {
+	out := []string{p, parent}
+	for cur := path.Parent(parent); cur != "/"; cur = path.Parent(cur) {
+		out = append(out, cur)
+	}
+	return out
+}
+
 func splitLines(s string) []string {
 	if s == "" {
 		return nil
@@ -1249,4 +1276,517 @@ func matchSingle(pattern, name string) bool {
 // Exported for broad use; imported by tests via _test package.
 func MatchPath(pattern, target string) bool {
 	return matchGlob(pattern, target)
+}
+
+// ── convert_file command ────────────────────────────────────────────────────
+
+// ConvertFileParams holds the parameters for the convert_file command.
+type ConvertFileParams struct {
+	Source       string
+	Destination  string
+	TemplatePath string
+	Overwrite    bool
+	// Media-specific allowlisted params.
+	VideoCodec   string
+	AudioCodec   string
+	VideoBitrate string
+	AudioBitrate string
+	Width        int
+	Height       int
+	FrameRate    int
+	SampleRate   int
+	Channels     int
+	Preset       string
+	CRF          int
+	StartTime    string
+	Duration     string
+}
+
+// ConvertFile converts a source file to a target format.
+func (s *Service) ConvertFile(ctx context.Context, params ConvertFileParams) (CommandResult, error) {
+	conv := s.converterClient()
+	if conv == nil {
+		return errResult("convert_file: converter not configured"), nil
+	}
+
+	// Validate paths.
+	if params.Source == "" || params.Destination == "" {
+		return errResult("convert_file: source and destination are required"), nil
+	}
+	normalizedSrc, err := path.Validate(params.Source)
+	if err != nil {
+		return errResult("convert_file: %v", err), nil
+	}
+	normalizedDst, err := path.Validate(params.Destination)
+	if err != nil {
+		return errResult("convert_file: %v", err), nil
+	}
+	var normalizedTpl string
+	if params.TemplatePath != "" {
+		normalizedTpl, err = path.Validate(params.TemplatePath)
+		if err != nil {
+			return errResult("convert_file: %v", err), nil
+		}
+	}
+
+	// Resolve source.
+	srcNode, err := s.repo.FindByPath(ctx, normalizedSrc)
+	if err != nil {
+		return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+	}
+	if srcNode == nil {
+		return errResult("convert_file: %s: No such file or directory", normalizedSrc), nil
+	}
+	if srcNode.Kind == domain.KindDirectory {
+		return errResult("convert_file: %s: Is a directory", normalizedSrc), nil
+	}
+
+	// Read source data.
+	srcData, err := s.readNodeData(ctx, srcNode)
+	if err != nil {
+		return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+	}
+
+	// Determine source and target formats from extensions (after node lookup).
+	srcFmt := extToFormat(normalizedSrc)
+	if srcFmt == "" {
+		return errResult("convert_file: cannot determine source format from extension"), nil
+	}
+	tgtFmt := extToFormat(normalizedDst)
+	if tgtFmt == "" {
+		return errResult("convert_file: cannot determine target format from extension"), nil
+	}
+
+	// Pre-conversion destination checks (non-authoritative — revalidated after
+	// conversion inside a transaction with locks).
+	dstPre, err := s.repo.FindByPath(ctx, normalizedDst)
+	if err != nil {
+		return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+	}
+	dstExistsBeforeConversion := dstPre != nil
+	if dstPre != nil {
+		if dstPre.Kind == domain.KindDirectory {
+			return errResult("convert_file: cannot overwrite directory '%s' with file", normalizedDst), nil
+		}
+		if !params.Overwrite {
+			return errResult("convert_file: cannot create '%s': File exists", normalizedDst), nil
+		}
+	}
+
+	// Validate parent directory of destination.
+	dstParent := path.Parent(normalizedDst)
+	if dstParent != "/" {
+		pn, err := s.repo.FindByPath(ctx, dstParent)
+		if err != nil {
+			return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+		}
+		if pn == nil || pn.Kind != domain.KindDirectory {
+			return errResult("convert_file: cannot create '%s': No such file or directory", normalizedDst), nil
+		}
+	}
+
+	// Determine if this is a document or media conversion.
+	isDoc := isDocumentSourceFormat(srcFmt) && isDocumentTargetFormat(tgtFmt)
+	isMedia := isMediaFormat(srcFmt) && isMediaFormat(tgtFmt)
+
+	// Explicitly reject pdf input before the generic unsupported check.
+	if srcFmt == "pdf" {
+		return errResult("convert_file: PDF input is not supported"), nil
+	}
+	if !isDoc && !isMedia {
+		return errResult("convert_file: unsupported conversion from '%s' to '%s'", srcFmt, tgtFmt), nil
+	}
+
+	var resultData []byte
+	var resultMIME string
+
+	if isDoc {
+		// Validate document pair.
+		if err := validateDocumentPairService(srcFmt, tgtFmt); err != nil {
+			return errResult("%v", err), nil
+		}
+
+		// Read optional template.
+		var tplData []byte
+		var tplFmt string
+		if normalizedTpl != "" {
+			tplNode, err := s.repo.FindByPath(ctx, normalizedTpl)
+			if err != nil {
+				return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+			}
+			if tplNode == nil {
+				return errResult("convert_file: template %s: No such file or directory", normalizedTpl), nil
+			}
+			if tplNode.Kind == domain.KindDirectory {
+				return errResult("convert_file: template %s: Is a directory", normalizedTpl), nil
+			}
+			tplData, err = s.readNodeData(ctx, tplNode)
+			if err != nil {
+				return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+			}
+			tplFmt = extToFormat(normalizedTpl)
+		}
+
+		docReq := converter.DocumentRequest{
+			SourceData:     srcData,
+			SourceFormat:   srcFmt,
+			TargetFormat:   tgtFmt,
+			TemplateData:   tplData,
+			TemplateFormat: tplFmt,
+		}
+		resp, err := conv.ConvertDocument(ctx, docReq)
+		if err != nil {
+			var valErr *converter.ValidationError
+			if errors.As(err, &valErr) {
+				return errResult("convert_file: %v", valErr), nil
+			}
+			return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+		}
+		resultData = resp.Data
+		resultMIME = resp.ContentType
+	} else {
+		// Media conversion.
+		medReq := converter.MediaRequest{
+			SourceData:   srcData,
+			SourceFormat: srcFmt,
+			TargetFormat: tgtFmt,
+			VideoCodec:   params.VideoCodec,
+			AudioCodec:   params.AudioCodec,
+			VideoBitrate: params.VideoBitrate,
+			AudioBitrate: params.AudioBitrate,
+			Width:        params.Width,
+			Height:       params.Height,
+			FrameRate:    params.FrameRate,
+			SampleRate:   params.SampleRate,
+			Channels:     params.Channels,
+			Preset:       params.Preset,
+			CRF:          params.CRF,
+			StartTime:    params.StartTime,
+			Duration:     params.Duration,
+		}
+		resp, err := conv.ConvertMedia(ctx, medReq)
+		if err != nil {
+			var valErr *converter.ValidationError
+			if errors.As(err, &valErr) {
+				return errResult("convert_file: %v", valErr), nil
+			}
+			return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+		}
+		resultData = resp.Data
+		resultMIME = resp.ContentType
+	}
+
+	// ── Transactional persistence with post-conversion revalidation ───────
+	// After a potentially long-running conversion, we:
+	// 1. Start a transaction
+	// 2. Lock destination and parent paths
+	// 3. Re-fetch destination by path
+	// 4. Validate the re-fetched state matches expectations (overwrite vs create)
+	// 5. Persist through the transaction
+	// This prevents writing output through a stale node ID when the destination
+	// was moved, deleted, or replaced during conversion.
+
+	if isDoc && isTextOutputFormat(tgtFmt) {
+		return s.persistTextOutputTx(ctx, normalizedDst, resultData, resultMIME, params.Overwrite, dstExistsBeforeConversion)
+	}
+	return s.persistBinaryOutputTx(ctx, normalizedDst, resultData, resultMIME, params.Overwrite, dstExistsBeforeConversion)
+}
+
+// persistTextOutputTx stores textual conversion output inside a transaction
+// that revalidates destination state after conversion.
+func (s *Service) persistTextOutputTx(ctx context.Context, p string, data []byte, mime string, overwrite bool, existedBeforeConversion bool) (CommandResult, error) {
+	if p == "/" {
+		return errResult("convert_file: cannot overwrite root"), nil
+	}
+
+	content := string(data)
+	size := int64(len(data))
+	mt := mime
+	if mt == "" {
+		mt = "text/plain"
+	}
+
+	tx, err := s.repo.BeginTx(ctx)
+	if err != nil {
+		return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// Lock destination path and parent path.
+	dstParent := path.Parent(p)
+	scopes := ancestorScopes(p, dstParent)
+	for _, lp := range sortScopes(scopes...) {
+		if err := tx.LockScope(ctx, lp); err != nil {
+			return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+		}
+	}
+
+	// Re-fetch destination by path to get current (post-conversion) state.
+	currentDst, err := tx.FindByPath(ctx, p)
+	if err != nil {
+		return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+	}
+
+	if overwrite {
+		if currentDst == nil {
+			// Destination was deleted during conversion. Create new node.
+			node := &repository.VFSNode{
+				AbsolutePath: p,
+				Kind:         domain.KindFile,
+				ContentText:  content,
+				SizeBytes:    size,
+				MIMEType:     mt,
+			}
+			if err := tx.Create(ctx, node); err != nil {
+				if strings.Contains(err.Error(), "duplicate") {
+					return errResult("convert_file: cannot create '%s': File exists", p), nil
+				}
+				return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+			}
+		} else {
+			if currentDst.Kind == domain.KindDirectory {
+				return errResult("convert_file: cannot overwrite directory '%s' with file", p), nil
+			}
+			currentDst.ContentText = content
+			currentDst.SizeBytes = size
+			currentDst.MIMEType = mt
+			currentDst.BlobID = nil
+			if err := tx.Update(ctx, currentDst); err != nil {
+				return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+			}
+		}
+	} else {
+		// Creating new file.
+		if currentDst != nil {
+			// Destination was created during conversion.
+			return errResult("convert_file: cannot create '%s': File exists", p), nil
+		}
+		if !existedBeforeConversion {
+			// Pre-flight already verified none existed. If one appeared, fail.
+		}
+		node := &repository.VFSNode{
+			AbsolutePath: p,
+			Kind:         domain.KindFile,
+			ContentText:  content,
+			SizeBytes:    size,
+			MIMEType:     mt,
+		}
+		if err := tx.Create(ctx, node); err != nil {
+			if strings.Contains(err.Error(), "duplicate") {
+				return errResult("convert_file: cannot create '%s': File exists", p), nil
+			}
+			return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+	}
+	return CommandResult{Response: ""}, nil
+}
+
+// persistBinaryOutputTx stores binary conversion output via blob storage,
+// then persists the VFS node inside a transaction that revalidates destination
+// state after conversion.
+func (s *Service) persistBinaryOutputTx(ctx context.Context, p string, data []byte, mime string, overwrite bool, existedBeforeConversion bool) (CommandResult, error) {
+	if p == "/" {
+		return errResult("convert_file: cannot overwrite root"), nil
+	}
+
+	// Upload blob outside the transaction (blob storage is independent).
+	key, err := s.blob.Put(ctx, bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+	}
+	blobKey := key
+
+	blobRec := &repository.BlobRecord{
+		StorageKey: key,
+		SizeBytes:  int64(len(data)),
+		MIMEType:   mime,
+	}
+	if err := s.repo.CreateBlob(ctx, blobRec); err != nil {
+		_ = s.blob.Delete(ctx, blobKey)
+		return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+	}
+	blobID := blobRec.ID
+
+	mt := mime
+	if mt == "" {
+		mt = "application/octet-stream"
+	}
+
+	tx, err := s.repo.BeginTx(ctx)
+	if err != nil {
+		_ = s.blob.Delete(ctx, blobKey)
+		_ = s.repo.DeleteBlob(ctx, blobID)
+		return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// Lock destination path and parent path.
+	dstParent := path.Parent(p)
+	scopes := ancestorScopes(p, dstParent)
+	for _, lp := range sortScopes(scopes...) {
+		if err := tx.LockScope(ctx, lp); err != nil {
+			_ = s.blob.Delete(ctx, blobKey)
+			_ = s.repo.DeleteBlob(ctx, blobID)
+			return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+		}
+	}
+
+	// Re-fetch destination by path to get current (post-conversion) state.
+	currentDst, err := tx.FindByPath(ctx, p)
+	if err != nil {
+		_ = s.blob.Delete(ctx, blobKey)
+		_ = s.repo.DeleteBlob(ctx, blobID)
+		return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+	}
+
+	if overwrite {
+		if currentDst == nil {
+			// Destination was deleted during conversion. Create new node.
+			node := &repository.VFSNode{
+				AbsolutePath: p,
+				Kind:         domain.KindFile,
+				BlobID:       &blobID,
+				SizeBytes:    int64(len(data)),
+				MIMEType:     mt,
+			}
+			if err := tx.Create(ctx, node); err != nil {
+				_ = s.blob.Delete(ctx, blobKey)
+				_ = s.repo.DeleteBlob(ctx, blobID)
+				if strings.Contains(err.Error(), "duplicate") {
+					return errResult("convert_file: cannot create '%s': File exists", p), nil
+				}
+				return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+			}
+		} else {
+			if currentDst.Kind == domain.KindDirectory {
+				_ = s.blob.Delete(ctx, blobKey)
+				_ = s.repo.DeleteBlob(ctx, blobID)
+				return errResult("convert_file: cannot overwrite directory '%s' with file", p), nil
+			}
+			currentDst.ContentText = ""
+			currentDst.BlobID = &blobID
+			currentDst.SizeBytes = int64(len(data))
+			currentDst.MIMEType = mt
+			if err := tx.Update(ctx, currentDst); err != nil {
+				_ = s.blob.Delete(ctx, blobKey)
+				_ = s.repo.DeleteBlob(ctx, blobID)
+				return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+			}
+		}
+	} else {
+		// Creating new file.
+		if currentDst != nil {
+			_ = s.blob.Delete(ctx, blobKey)
+			_ = s.repo.DeleteBlob(ctx, blobID)
+			return errResult("convert_file: cannot create '%s': File exists", p), nil
+		}
+		node := &repository.VFSNode{
+			AbsolutePath: p,
+			Kind:         domain.KindFile,
+			BlobID:       &blobID,
+			SizeBytes:    int64(len(data)),
+			MIMEType:     mt,
+		}
+		if err := tx.Create(ctx, node); err != nil {
+			_ = s.blob.Delete(ctx, blobKey)
+			_ = s.repo.DeleteBlob(ctx, blobID)
+			if strings.Contains(err.Error(), "duplicate") {
+				return errResult("convert_file: cannot create '%s': File exists", p), nil
+			}
+			return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		_ = s.blob.Delete(ctx, blobKey)
+		_ = s.repo.DeleteBlob(ctx, blobID)
+		return CommandResult{}, fmt.Errorf("convert_file: %w", err)
+	}
+	return CommandResult{Response: ""}, nil
+}
+
+func (s *Service) readNodeData(ctx context.Context, node *repository.VFSNode) ([]byte, error) {
+	if node.BlobID != nil {
+		blobRec, err := s.repo.FindBlob(ctx, *node.BlobID)
+		if err != nil {
+			return nil, fmt.Errorf("find blob: %w", err)
+		}
+		if blobRec == nil {
+			return []byte(node.ContentText), nil
+		}
+		rc, err := s.blob.Open(ctx, blobRec.StorageKey)
+		if err != nil {
+			return nil, fmt.Errorf("open blob: %w", err)
+		}
+		defer rc.Close()
+		return io.ReadAll(io.LimitReader(rc, maxSourceBlobBytes))
+	}
+	return []byte(node.ContentText), nil
+}
+
+func extToFormat(p string) string {
+	ext := strings.TrimPrefix(filepath.Ext(p), ".")
+	if ext == "" {
+		return ""
+	}
+	return strings.ToLower(ext)
+}
+
+func isDocumentSourceFormat(f string) bool {
+	return docSourceFormats[f]
+}
+func isDocumentTargetFormat(f string) bool {
+	return docTargetFormats[f]
+}
+func isMediaFormat(f string) bool {
+	return mediaFormatSet[f]
+}
+func isTextOutputFormat(f string) bool {
+	return textOutputSet[f]
+}
+
+func validateDocumentPairService(srcFmt, tgtFmt string) error {
+	if !docSourceFormats[srcFmt] {
+		return fmt.Errorf("convert_file: unsupported source format '%s'", srcFmt)
+	}
+	if !docTargetFormats[tgtFmt] {
+		return fmt.Errorf("convert_file: unsupported target format '%s'", tgtFmt)
+	}
+	if srcFmt == "pdf" {
+		return fmt.Errorf("convert_file: PDF input is not supported")
+	}
+	return nil
+}
+
+// Duplicate format tables (local to service to avoid cross-package coupling).
+// maxSourceBlobBytes caps source blob reads at 500 MB to prevent
+// unbounded memory growth from blob storage reads.
+const maxSourceBlobBytes = 500 << 20
+
+var docSourceFormats = map[string]bool{
+	"md": true, "markdown": true, "docx": true, "odt": true,
+	"txt": true, "rtf": true, "html": true, "htm": true,
+	"csv": true, "tsv": true, "xlsx": true,
+}
+
+var docTargetFormats = map[string]bool{
+	"md": true, "markdown": true, "docx": true, "odt": true,
+	"txt": true, "rtf": true, "html": true, "htm": true, "pdf": true,
+}
+
+var textOutputSet = map[string]bool{
+	"md": true, "markdown": true, "txt": true,
+	"html": true, "htm": true, "csv": true, "tsv": true,
+}
+
+var mediaFormatSet = map[string]bool{
+	"mp4": true, "webm": true, "mkv": true, "mov": true, "avi": true,
+	"mp3": true, "wav": true, "flac": true, "ogg": true, "aac": true,
+	"wma": true, "m4a": true, "opus": true,
+	"gif": true, "png": true, "jpg": true, "jpeg": true, "webp": true,
+	"bmp": true, "tiff": true, "svg": true,
 }
