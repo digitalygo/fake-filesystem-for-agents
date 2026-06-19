@@ -17,6 +17,7 @@ type Converter interface {
 	Ping(ctx context.Context) error
 	ConvertDocument(ctx context.Context, req DocumentRequest) (*ConvertResponse, error)
 	ConvertMedia(ctx context.Context, req MediaRequest) (*ConvertResponse, error)
+	ExtractText(ctx context.Context, req ExtractTextRequest) (*ConvertResponse, error)
 }
 
 // DocumentRequest holds the parameters for a document conversion.
@@ -26,6 +27,12 @@ type DocumentRequest struct {
 	TargetFormat   string
 	TemplateData   []byte
 	TemplateFormat string
+}
+
+// ExtractTextRequest holds the parameters for a text extraction request.
+type ExtractTextRequest struct {
+	SourceData   []byte
+	SourceFormat string
 }
 
 // MediaRequest holds the parameters for a media conversion.
@@ -298,6 +305,63 @@ func buildMediaMultipart(req MediaRequest) (io.Reader, string, error) {
 	return &buf, w.FormDataContentType(), nil
 }
 
+// ExtractText sends a text extraction request to the sidecar.
+func (c *HTTPClient) ExtractText(ctx context.Context, req ExtractTextRequest) (*ConvertResponse, error) {
+	body, contentType, err := buildExtractTextMultipart(req)
+	if err != nil {
+		return nil, fmt.Errorf("extract text: %w", err)
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/document/extract-text", body)
+	if err != nil {
+		return nil, fmt.Errorf("extract text: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", contentType)
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("extract text: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			return nil, &ValidationError{Message: parseSidecarError(respBody)}
+		}
+		return nil, fmt.Errorf("extract text: status %d: %s", resp.StatusCode, parseSidecarError(respBody))
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxDocResponseBytes))
+	if err != nil {
+		return nil, fmt.Errorf("extract text: read response: %w", err)
+	}
+
+	return &ConvertResponse{Data: data, ContentType: "text/plain; charset=utf-8"}, nil
+}
+
+func buildExtractTextMultipart(req ExtractTextRequest) (io.Reader, string, error) {
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+
+	srcPart, err := w.CreateFormFile("source", "source."+req.SourceFormat)
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err := srcPart.Write(req.SourceData); err != nil {
+		return nil, "", err
+	}
+
+	if err := w.WriteField("source_format", req.SourceFormat); err != nil {
+		return nil, "", err
+	}
+
+	if err := w.Close(); err != nil {
+		return nil, "", err
+	}
+	return &buf, w.FormDataContentType(), nil
+}
+
 // NopConverter is a Converter that always returns "converter not configured".
 // It is used as a safe nil-object default.
 type NopConverter struct{}
@@ -311,5 +375,9 @@ func (NopConverter) ConvertDocument(_ context.Context, _ DocumentRequest) (*Conv
 }
 
 func (NopConverter) ConvertMedia(_ context.Context, _ MediaRequest) (*ConvertResponse, error) {
+	return nil, fmt.Errorf("converter not configured")
+}
+
+func (NopConverter) ExtractText(_ context.Context, _ ExtractTextRequest) (*ConvertResponse, error) {
 	return nil, fmt.Errorf("converter not configured")
 }

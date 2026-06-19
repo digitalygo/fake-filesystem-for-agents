@@ -1112,3 +1112,134 @@ func TestNopConverter_SatisfiesInterface(t *testing.T) {
 	var _ Converter = &NopConverter{}
 	// Compile-time check — if it compiles, NopConverter implements Converter.
 }
+
+// ── ExtractText client tests ─────────────────────────────────────────────────
+
+func TestHTTPClient_ExtractText_Success(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/document/extract-text" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = r.ParseMultipartForm(50 << 20)
+		srcFmt := r.FormValue("source_format")
+		if srcFmt == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"error":"source_format is required"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("extracted text content"))
+	}))
+	defer srv.Close()
+
+	client := NewHTTPClient(srv.URL)
+	resp, err := client.ExtractText(context.Background(), ExtractTextRequest{
+		SourceData:   []byte("fake pdf bytes"),
+		SourceFormat: "pdf",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !bytes.Equal(resp.Data, []byte("extracted text content")) {
+		t.Errorf("expected 'extracted text content', got %q", string(resp.Data))
+	}
+	if !strings.Contains(resp.ContentType, "text/plain") {
+		t.Errorf("expected text/plain, got %s", resp.ContentType)
+	}
+}
+
+func TestHTTPClient_ExtractText_ValidationError4xx(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":"unsupported format for text extraction: 'exe'"}`)
+	}))
+	defer srv.Close()
+
+	client := NewHTTPClient(srv.URL)
+	_, err := client.ExtractText(context.Background(), ExtractTextRequest{
+		SourceData:   []byte("data"),
+		SourceFormat: "exe",
+	})
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	valErr, ok := err.(*ValidationError)
+	if !ok {
+		t.Fatalf("expected *ValidationError, got %T", err)
+	}
+	if !strings.Contains(valErr.Message, "unsupported format for text extraction") {
+		t.Errorf("unexpected message: %s", valErr.Message)
+	}
+}
+
+func TestHTTPClient_ExtractText_InfraError5xx(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, `{"error":"text extraction failed"}`)
+	}))
+	defer srv.Close()
+
+	client := NewHTTPClient(srv.URL)
+	_, err := client.ExtractText(context.Background(), ExtractTextRequest{
+		SourceData:   []byte("pdf data"),
+		SourceFormat: "pdf",
+	})
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if _, ok := err.(*ValidationError); ok {
+		t.Fatal("5xx should not be a ValidationError")
+	}
+	if !strings.Contains(err.Error(), "status 500") {
+		t.Errorf("expected status 500 in error, got: %v", err)
+	}
+}
+
+func TestNopConverter_ExtractText(t *testing.T) {
+	t.Parallel()
+	n := &NopConverter{}
+	_, err := n.ExtractText(context.Background(), ExtractTextRequest{
+		SourceData:   []byte("data"),
+		SourceFormat: "pdf",
+	})
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(err.Error(), "converter not configured") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+func TestBuildExtractTextMultipart_Basic(t *testing.T) {
+	t.Parallel()
+
+	body, ct, err := buildExtractTextMultipart(ExtractTextRequest{
+		SourceData:   []byte("pdf content"),
+		SourceFormat: "pdf",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !strings.HasPrefix(ct, "multipart/form-data") {
+		t.Errorf("expected multipart/form-data, got %s", ct)
+	}
+
+	data, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if !bytes.Contains(data, []byte("source.pdf")) {
+		t.Error("expected source filename in body")
+	}
+	if !bytes.Contains(data, []byte("source_format")) {
+		t.Error("expected source_format in body")
+	}
+}
