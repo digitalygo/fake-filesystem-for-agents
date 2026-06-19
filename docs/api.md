@@ -12,6 +12,8 @@ The API exposes two operational endpoints and one command-routing endpoint plus 
 - `GET /readyz` — readiness (checks postgres, ltree persistence, and blob storage)
 - `POST /v1/filesystem/commands/{command}` — all filesystem operations
 - `GET /v1/filesystem/binary?path=<path>` — binary file download
+- `POST /v1/filesystem/archive/jobs/upload-extract` — upload and extract a zip archive (disabled by default)
+- `GET /v1/filesystem/archive/jobs/{job_id}` — poll an async archive job (disabled by default)
 
 ### Request format
 
@@ -93,8 +95,8 @@ All commands share the same request body schema. Only the fields relevant to eac
 | Field | Type | Used by |
 |-------|------|---------|
 | `path` | string | `ls`, `read_file`, `touch`, `rm`, `mkdir`, `tree`, `edit_file`, `write_file`, `get_file_metadata`, `grep` |
-| `source` | string | `cp`, `mv`, `convert_file` |
-| `destination` | string | `cp`, `mv`, `convert_file` |
+| `source` | string | `cp`, `mv`, `convert_file`, `create_zip`, `extract_zip` |
+| `destination` | string | `cp`, `mv`, `convert_file`, `create_zip`, `extract_zip` |
 | `from` | int | `read_file` |
 | `to` | int | `read_file` |
 | `recursive` | bool | `rm`, `cp` |
@@ -681,6 +683,141 @@ Text files fall back to streaming the text content with `Content-Type: text/plai
 
 ---
 
+## Archive jobs (disabled by default)
+
+The archive job subsystem is off unless `ARCHIVE_JOBS_ENABLED=true` is set at startup. When disabled, `create_zip` and `extract_zip` commands return `"archive jobs are not enabled"` and the archive-specific routes return 404.
+
+### Feature flag
+
+Set `ARCHIVE_JOBS_ENABLED=true` in the environment or compose file. Default is `false`.
+
+### Async model
+
+`create_zip` and `extract_zip` return immediate acknowledgements with a `job_id` and `status: "pending"`. A background worker in the API process picks up jobs and executes them.
+
+`upload-extract` follows an extended lifecycle: the endpoint returns `status: "received"` as soon as the multipart upload is accepted. Background staging moves the job to `pending` before the worker picks it up. The full lifecycle is: `received` → `pending` → `running` → `succeeded|failed`.
+
+Poll `GET /v1/filesystem/archive/jobs/{job_id}` to check completion for any archive job type.
+
+### Archive commands
+
+#### `create_zip`
+
+Create a zip archive from a VFS file or directory. The zip is stored in the VFS and can be downloaded via the binary endpoint.
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `source` | Yes | Absolute path to source file or directory |
+| `destination` | Yes | Absolute path for the output `.zip` file (must end in `.zip`) |
+
+```bash
+curl -s -X POST http://localhost:8080/v1/filesystem/commands/create_zip \
+  -H 'Content-Type: application/json' \
+  -d '{"source":"/projects","destination":"/backups/projects.zip"}'
+
+# Response: {"response":"job enqueued","job_id":"abc-123","status":"pending"}
+```
+
+#### `extract_zip`
+
+Extract a zip file stored in the VFS into a destination directory.
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `source` | Yes | Absolute path to the `.zip` file in the VFS |
+| `destination` | Yes | Absolute path to the extraction destination directory |
+
+```bash
+curl -s -X POST http://localhost:8080/v1/filesystem/commands/extract_zip \
+  -H 'Content-Type: application/json' \
+  -d '{"source":"/backups/projects.zip","destination":"/restored"}'
+
+# Response: {"response":"job enqueued","job_id":"def-456","status":"pending"}
+```
+
+### Endpoints
+
+#### Text ingestion during extraction
+
+Archive extraction (`extract_zip` and `upload-extract`) now ingests text for supported document formats. The converter sidecar extracts searchable text stored in the `ContentText` database column, while the original binary bytes remain in blob storage. This means `read_file` and `grep` can operate on extracted text, and `GET /v1/filesystem/binary` returns the original bytes.
+
+**Blob + extracted-text formats:** `pdf`, `docx`, `odt`, `rtf`, `xlsx` — original bytes preserved in blob storage, extracted text in `ContentText`. Text extraction degrades gracefully: if the converter is unavailable or extraction fails, the blob is still stored but `ContentText` stays empty (file remains downloadable). PDFs must already include a text layer; OCR is not supported in this pass.
+
+**Direct text/light-path formats:** `html`, `htm`, `csv`, `tsv`, `md`, `markdown`, `txt` — stored directly as `ContentText` when the content is valid UTF-8, with no blob reference.
+
+All other file types (images, media, unknown binaries) follow the existing binary-only blob path with no extracted text.
+
+#### `POST /v1/filesystem/archive/jobs/upload-extract`
+
+Upload a `.zip` file via multipart form and extract it into the VFS asynchronously. Accepts exactly one file in the `file` field plus a `destination` form field. Body limit: 600 MiB.
+
+The endpoint acknowledges immediately with `status: "received"` (HTTP 202) after accepting the upload. Background staging moves the job to `pending`, then the worker executes it. Poll for completion as usual.
+
+```bash
+curl -X POST http://localhost:8080/v1/filesystem/archive/jobs/upload-extract \
+  -F "file=@archive.zip" \
+  -F "destination=/data/imported"
+
+# Response (202): {"response":"job enqueued","job_id":"ghi-789","status":"received"}
+```
+
+##### Postman: upload and extract a zip archive
+
+1. Set the method to `POST` and the URL to `http://127.0.0.1:8080/v1/filesystem/archive/jobs/upload-extract`.
+2. Under **Body**, select **form-data**.
+3. Add a `file` field:
+   - Change the field type dropdown from **Text** to **File**.
+   - Click **Select Files** and pick the `.zip` archive to upload.
+4. Add a `destination` field (type **Text**) with the absolute VFS path, e.g. `/data/imported`.
+5. Click **Send**.
+
+Response (202):
+
+```json
+{"response":"job enqueued","job_id":"<uuid>","status":"received"}
+```
+
+Poll `GET /v1/filesystem/archive/jobs/{job_id}` until `status` is `succeeded` or `failed`. The job transitions through `received` → `pending` → `running` → terminal state.
+
+**Prerequisites**: `ARCHIVE_JOBS_ENABLED=true` must be set at startup. The multipart body limit is **600 MiB**.
+
+#### `GET /v1/filesystem/archive/jobs/{job_id}`
+
+Poll an archive job for its current state and results.
+
+```bash
+curl -s http://localhost:8080/v1/filesystem/archive/jobs/abc-123
+
+# Response (200):
+# {
+#   "response": "job found",
+#   "job_id": "abc-123",
+#   "status": "succeeded",
+#   "result": {"summary":"zip created","target_path":"/backups/projects.zip","size_bytes":1234}
+# }
+```
+
+Job statuses: `received` (upload-extract only), `pending`, `running`, `succeeded`, `failed`. Terminal states include `result` (on success) or `error` (on failure). Expired `running` jobs (claim TTL: 5 minutes) are automatically reclaimed by the worker.
+
+### Zip safety limits
+
+Extraction enforces these limits. Any violation causes entry rejection with a reason code.
+
+| Limit | Value |
+|-------|-------|
+| Max entries | 10 000 |
+| Max per-file uncompressed bytes | 600 MiB |
+| Max total uncompressed bytes | 600 MiB |
+| Max compression ratio | 200× (reject if decompressed > 200x compressed size) |
+| Traversal rejection | Entries with `/../`, `/./`, `\`, absolute paths, exact `.` or `..` |
+| Symlink rejection | Unix symlink entries are rejected |
+| System metadata ignored | OS metadata entries are skipped (not extracted): `__MACOSX/`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`, `.Spotlight-V100/`, `.Trashes/`, `.fseventsd/` |
+| Duplicate rejection | Case-insensitive duplicate file names are rejected |
+| No nested extraction | Extracted files are not recursively extracted |
+| Error sanitization | Polling `error` field uses stable text; infrastructure errors are `"internal server error"` |
+
+---
+
 ## Notable quirks for SDK and client authors
 
 1. **HTTP 200 on errors.** Do not rely on status codes alone to detect command failure — check `response` for error text.
@@ -704,3 +841,134 @@ Text files fall back to streaming the text content with `Content-Type: text/plai
 10. **No implicit parent creation.** `touch`, `write_file`, and `mkdir` (without `parents`) require the parent directory to exist.
 
 11. **`convert_file` output routing.** Converted text formats (md, txt, html, csv, tsv) land in the filesystem as `ContentText` and are immediately readable via `read_file`. Binary outputs (pdf, docx, odt, rtf, media) go to blob storage and must be downloaded via `GET /v1/filesystem/binary`.
+
+---
+
+## Converter sidecar (internal)
+
+The converter is a separate internal service at `http://converter:8080` inside the Docker Compose network. It handles document conversion, text extraction, and media conversion. The main API calls these endpoints internally; they are **not** part of the public API surface and are only reachable from within the Compose network.
+
+### `GET /healthz` (converter)
+
+Liveness check. Returns 200 if the converter process is running.
+
+```bash
+curl http://converter:8080/healthz
+# {"status":"ok"}
+```
+
+### `GET /readyz` (converter)
+
+Readiness check. Returns 200 if pandoc, typst, ffmpeg, and pdftotext are on PATH. Returns 503 with a `missing` array listing unavailable tools on failure.
+
+```bash
+curl http://converter:8080/readyz
+# {"status":"ready"}
+```
+
+Failure example:
+
+```json
+{"status":"not ready","missing":["pandoc"]}
+```
+
+### Converter conversion and extraction endpoints
+
+All converter endpoints accept `multipart/form-data`. Errors return `application/json` with an `error` field and appropriate HTTP status codes (400 for validation, 500 for infrastructure). Successful conversions return the output bytes directly with the appropriate `Content-Type`.
+
+#### `POST /document/convert`
+
+Convert a document from one format to another using pandoc (with typst for PDF output).
+
+**Body cap:** 50 MiB.
+
+**Fields:**
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `source` | Yes | The source file to convert |
+| `source_format` | Yes | Source format extension (e.g. `md`, `docx`) |
+| `target_format` | Yes | Target format extension (e.g. `pdf`, `html`) |
+| `template` | No | Optional template file for pandoc |
+| `template_format` | No | Required when `template` is supplied (e.g. `docx`, `html`) |
+
+**Supported source formats:** `md`, `markdown`, `docx`, `odt`, `txt`, `rtf`, `html`, `htm`, `csv`, `tsv`, `xlsx`
+
+**Supported target formats:** `md`, `markdown`, `docx`, `odt`, `txt`, `rtf`, `html`, `htm`, `pdf`
+
+PDF input is not supported. xlsx, csv, and tsv are source-only. Support is pair-based, not all-to-all.
+
+Template behavior mirrors `convert_file`: templates use `--reference-doc` for docx/odt targets, `--template` otherwise. PDF targets use typst as the PDF engine (`--pdf-engine typst`).
+
+Responses:
+
+- **200:** Raw conversion output with appropriate `Content-Type` (e.g. `application/pdf`, `text/html`).
+- **400:** Validation error (unsupported format, missing fields, body too large). JSON body with `error` field.
+- **405:** Method not allowed.
+- **500:** Conversion failure. JSON body with `error` field.
+
+#### `POST /document/extract-text`
+
+Extract plain text from a supported document format. PDF uses pdftotext; all other formats use pandoc `--to plain`.
+
+**Body cap:** 50 MiB.
+
+**Fields:**
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `source` | Yes | The source file to extract text from |
+| `source_format` | Yes | Source format extension |
+
+**Supported formats:** `pdf`, `docx`, `odt`, `rtf`, `html`, `htm`, `csv`, `tsv`, `xlsx`, `md`, `markdown`, `txt`
+
+Responses:
+
+- **200:** Extracted text as `text/plain; charset=utf-8`.
+- **400:** Validation error (unsupported format, missing fields, body too large, output too large). JSON body with `error` field.
+- **405:** Method not allowed.
+- **500:** Extraction failure. JSON body with `error` field.
+
+#### `POST /media/convert`
+
+Convert media files using ffmpeg. Supports video transcode, audio conversion, image resize, and other ffmpeg operations.
+
+**Body cap:** 200 MiB.
+
+**Fields:**
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `source` | Yes | The source file to convert |
+| `source_format` | Yes | Source format extension (e.g. `mov`, `png`) |
+| `target_format` | Yes | Target format extension (e.g. `mp4`, `webp`) |
+| `video_codec` | No | ffmpeg `-c:v` (e.g. `libx264`) |
+| `audio_codec` | No | ffmpeg `-c:a` (e.g. `aac`) |
+| `video_bitrate` | No | ffmpeg `-b:v` (e.g. `2M`) |
+| `audio_bitrate` | No | ffmpeg `-b:a` (e.g. `128k`) |
+| `width` | No | Output width in pixels (requires `height`) |
+| `height` | No | Output height in pixels (requires `width`) |
+| `frame_rate` | No | ffmpeg `-r` (e.g. `30`) |
+| `sample_rate` | No | ffmpeg `-ar` (e.g. `44100`) |
+| `channels` | No | ffmpeg `-ac` (e.g. `2`) |
+| `preset` | No | ffmpeg `-preset` (e.g. `medium`) |
+| `crf` | No | ffmpeg `-crf` (e.g. `23`) |
+| `start_time` | No | ffmpeg `-ss` (e.g. `00:01:30`) |
+| `duration` | No | ffmpeg `-t` (e.g. `00:05:00`) |
+
+**Supported extensions:** `mp4`, `webm`, `mkv`, `mov`, `avi`, `mp3`, `wav`, `flac`, `ogg`, `aac`, `wma`, `m4a`, `opus`, `gif`, `png`, `jpg`, `jpeg`, `webp`, `bmp`, `tiff`, `svg`
+
+Responses:
+
+- **200:** Raw conversion output with appropriate `Content-Type` (e.g. `video/mp4`, `image/webp`).
+- **400:** Validation error (unsupported format, missing fields, body too large). JSON body with `error` field.
+- **405:** Method not allowed.
+- **500:** Conversion failure. JSON body with `error` field.
+
+### Converter output size limits
+
+| Limit | Value |
+|-------|-------|
+| Document conversion output | 100 MiB |
+| Media conversion output | 500 MiB |
+| Text extraction output | 50 MiB |

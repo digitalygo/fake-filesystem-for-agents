@@ -13,7 +13,7 @@ info:
 
 servers:
   - url: http://{host}:{port}
-    description: Local development server
+    description: Local development API server
     variables:
       host:
         default: "127.0.0.1"
@@ -21,6 +21,8 @@ servers:
       port:
         default: "8080"
         description: API port
+  - url: http://converter:8080
+    description: Internal converter sidecar (Docker network only — not part of the public API)
 
 paths:
   # ── operational endpoints ──────────────────────────────────────────────
@@ -28,7 +30,11 @@ paths:
   /healthz:
     get:
       summary: Liveness check
-      description: Returns 200 if the process is running. Does not check dependencies.
+      description: |
+        Returns 200 if the process is running. Does not check dependencies.
+
+        The converter sidecar also exposes an internal `/healthz` endpoint on
+        `http://converter:8080` with an identical contract.
       operationId: healthz
       tags: [operational]
       responses:
@@ -48,6 +54,10 @@ paths:
         Returns 200 if all dependencies (PostgreSQL, ltree persistence, blob
         storage) are reachable. Returns 503 with error details if any check
         fails.
+
+        The converter sidecar also exposes an internal `/readyz` endpoint on
+        `http://converter:8080` that checks pandoc, typst, ffmpeg, and
+        pdftotext availability.
       operationId: readyz
       tags: [operational]
       responses:
@@ -120,6 +130,8 @@ paths:
               - grep
               - get_file_metadata
               - convert_file
+              - create_zip
+              - extract_zip
       requestBody:
         required: true
         content:
@@ -290,6 +302,16 @@ paths:
                 summary: Get file metadata
                 value:
                   path: "/home/notes.txt"
+              create_zip:
+                summary: Enqueue zip creation from VFS source
+                value:
+                  source: "/home/projects"
+                  destination: "/home/projects.zip"
+              extract_zip:
+                summary: Enqueue zip extraction to VFS destination
+                value:
+                  source: "/home/projects.zip"
+                  destination: "/home/restored"
       responses:
         "200":
           description: |
@@ -314,6 +336,12 @@ paths:
                   summary: Successful conversion (empty response on success)
                   value:
                     response: ""
+                create_zip_ack:
+                  summary: Async job acknowledgement for create_zip/extract_zip
+                  value:
+                    response: "job enqueued"
+                    job_id: "abc-123-def"
+                    status: "pending"
                 convert_file_error:
                   summary: Conversion validation error
                   value:
@@ -443,6 +471,417 @@ paths:
               example:
                 response: "internal server error"
 
+  # ── archive job endpoints (disabled by default) ─────────────────────────
+
+  /v1/filesystem/archive/jobs/upload-extract:
+    post:
+      summary: Upload and extract a zip archive asynchronously
+      description: |
+        Upload a `.zip` file via multipart form data and enqueue an async
+        extraction job. Returns 202 with `status: "received"` — the upload is
+        accepted immediately, then staged to `pending` in the background before
+        worker execution. The full lifecycle is:
+        `received → pending → running → succeeded|failed`.
+
+        This endpoint is only available when `ARCHIVE_JOBS_ENABLED=true`.
+
+        **Safety limits:** max 10 000 entries, 600 MiB per file, 600 MiB total,
+        200× compression ratio. Traversal entries, symlinks, duplicate names,
+        and OS metadata entries (`__MACOSX/`, `.DS_Store`, `Thumbs.db`,
+        `desktop.ini`, `._*`, `.Spotlight-V100/`, `.Trashes/`, `.fseventsd/`)
+        are skipped. Body limit: 600 MiB.
+
+        **Text ingestion:** during extraction, the converter sidecar extracts
+        searchable text from supported binary document formats (`pdf`, `docx`,
+        `odt`, `rtf`, `xlsx`) and stores it in `ContentText` while preserving
+        original bytes in blob storage. Light-path text formats (`html`, `htm`,
+        `csv`, `tsv`, `md`, `markdown`, `txt`) are stored as `ContentText`
+        directly. `read_file` and `grep` operate on extracted text;
+        `GET /v1/filesystem/binary` returns original bytes for blob-backed
+        files. PDFs must already contain a text layer; OCR is not included.
+      operationId: archiveUploadExtract
+      tags: [archive]
+      parameters: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, destination]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: The zip file to upload and extract. Exactly one file required.
+                destination:
+                  type: string
+                  description: Absolute VFS path for the extraction destination directory.
+                  example: "/data/imported"
+      responses:
+        "202":
+          description: Job enqueued successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArchiveJobAck"
+              example:
+                response: "job enqueued"
+                job_id: "abc-123-def"
+                status: "received"
+        "400":
+          description: Bad request (missing file, invalid destination, not a zip)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArchiveJobError"
+        "500":
+          description: Infrastructure failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArchiveJobError"
+              example:
+                response: "internal server error"
+
+  /v1/filesystem/archive/jobs/{job_id}:
+    get:
+      summary: Poll an async archive job for status and results
+      description: |
+        Returns current state of an async archive job. Terminal states
+        (`succeeded`, `failed`) include `result` or `error` fields.
+        `upload-extract` jobs may also be observed in the `received` state
+        before background staging moves them to `pending`.
+
+        This endpoint is only available when `ARCHIVE_JOBS_ENABLED=true`.
+      operationId: archiveJobStatus
+      tags: [archive]
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          description: The job ID returned when the job was enqueued.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Job found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArchiveJobStatus"
+              examples:
+                received:
+                  summary: Job received, not yet staged to pending (upload-extract only)
+                  value:
+                    response: "job found"
+                    job_id: "abc-123-def"
+                    status: "received"
+                pending:
+                  summary: Job still pending
+                  value:
+                    response: "job found"
+                    job_id: "abc-123-def"
+                    status: "pending"
+                succeeded:
+                  summary: Job completed successfully
+                  value:
+                    response: "job found"
+                    job_id: "abc-123-def"
+                    status: "succeeded"
+                    result:
+                      summary: "zip created"
+                      target_path: "/home/projects.zip"
+                      size_bytes: 12345
+                failed:
+                  summary: Job failed
+                  value:
+                    response: "job found"
+                    job_id: "abc-123-def"
+                    status: "failed"
+                    error: "archive: source not found"
+        "404":
+          description: Job not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArchiveJobError"
+              example:
+                response: "job not found"
+        "500":
+          description: Infrastructure failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArchiveJobError"
+              example:
+                response: "internal server error"
+
+
+  # ── converter sidecar endpoints (internal only) ─────────────────────────
+
+  /document/convert:
+    servers:
+      - url: http://converter:8080
+        description: Internal converter sidecar
+    post:
+      summary: Convert a document between supported formats
+      description: |
+        Converts a document using pandoc (with typst for PDF output).
+        Accepts multipart form-data with the source file, source and target
+        format identifiers, and an optional template file.
+
+        **Body cap:** 50 MiB.
+
+        **Source formats:** md, markdown, docx, odt, txt, rtf, html, htm, csv, tsv, xlsx.
+        **Target formats:** md, markdown, docx, odt, txt, rtf, html, htm, pdf.
+        PDF input is not supported. xlsx, csv, tsv are source-only.
+
+        Templates use `--reference-doc` for docx/odt targets, `--template` otherwise.
+        PDF targets use typst (`--pdf-engine typst`).
+      operationId: converterDocumentConvert
+      tags: [converter-internal]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [source, source_format, target_format]
+              properties:
+                source:
+                  type: string
+                  format: binary
+                  description: The source document file.
+                source_format:
+                  type: string
+                  description: Source format extension (e.g. `md`, `docx`).
+                  example: "md"
+                target_format:
+                  type: string
+                  description: Target format extension (e.g. `pdf`, `html`).
+                  example: "pdf"
+                template:
+                  type: string
+                  format: binary
+                  description: Optional template file for pandoc.
+                template_format:
+                  type: string
+                  description: Required when template is supplied (e.g. `docx`, `html`).
+                  example: "docx"
+      responses:
+        "200":
+          description: Conversion succeeded. Raw output bytes with appropriate Content-Type.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: Validation error (unsupported format, missing fields, body too large).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConverterErrorResponse"
+              example:
+                error: "unsupported source format 'xyz'"
+        "405":
+          description: Method not allowed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConverterErrorResponse"
+        "500":
+          description: Conversion failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConverterErrorResponse"
+              example:
+                error: "conversion failed"
+
+  /document/extract-text:
+    servers:
+      - url: http://converter:8080
+        description: Internal converter sidecar
+    post:
+      summary: Extract plain text from a document
+      description: |
+        Extracts plain text from a supported document format. PDF uses
+        pdftotext; all other formats use pandoc `--to plain`.
+
+        **Body cap:** 50 MiB.
+
+        **Supported formats:** pdf, docx, odt, rtf, html, htm, csv, tsv, xlsx,
+        md, markdown, txt.
+      operationId: converterExtractText
+      tags: [converter-internal]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [source, source_format]
+              properties:
+                source:
+                  type: string
+                  format: binary
+                  description: The source document file.
+                source_format:
+                  type: string
+                  description: Source format extension (e.g. `pdf`, `docx`).
+                  example: "pdf"
+      responses:
+        "200":
+          description: Text extracted successfully.
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: "Extracted document text content..."
+        "400":
+          description: Validation error (unsupported format, missing fields, body too large).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConverterErrorResponse"
+              example:
+                error: "unsupported format for text extraction: 'xyz'"
+        "405":
+          description: Method not allowed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConverterErrorResponse"
+        "500":
+          description: Extraction failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConverterErrorResponse"
+              example:
+                error: "text extraction failed"
+
+  /media/convert:
+    servers:
+      - url: http://converter:8080
+        description: Internal converter sidecar
+    post:
+      summary: Convert media files with ffmpeg
+      description: |
+        Converts media files using ffmpeg. Supports video transcode, audio
+        conversion, image resize, and other ffmpeg operations.
+
+        **Body cap:** 200 MiB.
+
+        **Supported extensions:** mp4, webm, mkv, mov, avi, mp3, wav, flac,
+        ogg, aac, wma, m4a, opus, gif, png, jpg, jpeg, webp, bmp, tiff, svg.
+      operationId: converterMediaConvert
+      tags: [converter-internal]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [source, source_format, target_format]
+              properties:
+                source:
+                  type: string
+                  format: binary
+                  description: The source media file.
+                source_format:
+                  type: string
+                  description: Source format extension (e.g. `mov`, `png`).
+                  example: "mov"
+                target_format:
+                  type: string
+                  description: Target format extension (e.g. `mp4`, `webp`).
+                  example: "mp4"
+                video_codec:
+                  type: string
+                  description: ffmpeg `-c:v` (e.g. `libx264`).
+                  example: "libx264"
+                audio_codec:
+                  type: string
+                  description: ffmpeg `-c:a` (e.g. `aac`).
+                  example: "aac"
+                video_bitrate:
+                  type: string
+                  description: ffmpeg `-b:v` (e.g. `2M`).
+                  example: "2M"
+                audio_bitrate:
+                  type: string
+                  description: ffmpeg `-b:a` (e.g. `128k`).
+                  example: "128k"
+                width:
+                  type: integer
+                  description: Output width in pixels (requires `height`).
+                  example: 1920
+                height:
+                  type: integer
+                  description: Output height in pixels (requires `width`).
+                  example: 1080
+                frame_rate:
+                  type: integer
+                  description: ffmpeg `-r` (e.g. `30`).
+                  example: 30
+                sample_rate:
+                  type: integer
+                  description: ffmpeg `-ar` (e.g. `44100`).
+                  example: 44100
+                channels:
+                  type: integer
+                  description: ffmpeg `-ac` (e.g. `2`).
+                  example: 2
+                preset:
+                  type: string
+                  description: ffmpeg `-preset` (e.g. `medium`).
+                  example: "medium"
+                crf:
+                  type: integer
+                  description: ffmpeg `-crf` (e.g. `23`).
+                  example: 23
+                start_time:
+                  type: string
+                  description: ffmpeg `-ss` (e.g. `00:01:30`).
+                  example: "00:01:30"
+                duration:
+                  type: string
+                  description: ffmpeg `-t` (e.g. `00:05:00`).
+                  example: "00:05:00"
+      responses:
+        "200":
+          description: Conversion succeeded. Raw output bytes with appropriate Content-Type.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: Validation error (unsupported format, missing fields, body too large).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConverterErrorResponse"
+              example:
+                error: "unsupported media source format 'xyz'"
+        "405":
+          description: Method not allowed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConverterErrorResponse"
+        "500":
+          description: Conversion failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConverterErrorResponse"
+              example:
+                error: "conversion failed"
+
 # ── component schemas ──────────────────────────────────────────────────────
 
 components:
@@ -500,6 +939,17 @@ components:
             exceeded the command's output limit (e.g. `read_file` defaults
             to 1000 lines, `tree` caps at 2000 nodes, `grep` caps at 200
             matches, `glob` caps at 200 matches).
+        job_id:
+          type: string
+          description: |
+            Present for async archive commands (`create_zip`, `extract_zip`)
+            containing the enqueued job ID for polling.
+        status:
+          type: string
+          description: |
+            Present for async archive commands containing the initial job
+            status (`"pending"` for `create_zip`/`extract_zip`, `"received"`
+            for `upload-extract`).
 
     CommandRequest:
       type: object
@@ -841,6 +1291,85 @@ components:
           description: |
             Duration limit to pass to ffmpeg (`-t`). Only valid for
             media conversions.
-
             Used by: `convert_file`.
           example: "00:05:00"
+
+    ArchiveJobAck:
+      type: object
+      required: [response, job_id, status]
+      properties:
+        response:
+          type: string
+          description: Always `"job enqueued"`.
+        job_id:
+          type: string
+          description: The UUID of the enqueued job for polling.
+        status:
+          type: string
+          enum: [received, pending]
+          description: |
+            Initial job status. `"received"` for `upload-extract` (accepted
+            but not yet staged). `"pending"` for `create_zip`/`extract_zip`.
+
+    ArchiveJobError:
+      type: object
+      required: [response]
+      properties:
+        response:
+          type: string
+          description: Error description text.
+
+    ArchiveJobStatus:
+      type: object
+      required: [response, job_id, status]
+      properties:
+        response:
+          type: string
+          description: Always `"job found"`.
+        job_id:
+          type: string
+          description: The job UUID.
+        status:
+          type: string
+          enum: [received, pending, running, succeeded, failed]
+          description: Current job lifecycle status.
+        result:
+          type: object
+          description: Present when status is `succeeded`. Contains job-specific output.
+        error:
+          type: string
+          description: Present when status is `failed`. Contains the error message.
+    ConverterErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: Error description text.
+
+    ConverterReadyResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ready]
+          description: Always `ready` when all tool dependencies are available.
+
+    ConverterReadyErrorResponse:
+      type: object
+      required: [status, missing]
+      properties:
+        status:
+          type: string
+          enum: ["not ready"]
+          description: Indicates one or more tool dependencies are unavailable.
+        missing:
+          type: array
+          description: List of unavailable tool names.
+          items:
+            type: string
+          example:
+            - "pandoc"
+            - "ffmpeg"
+
