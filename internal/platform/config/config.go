@@ -17,15 +17,16 @@ import (
 // Config holds the application configuration. All fields are zero-valued
 // until populated by FromEnv() or an explicit loader.
 type Config struct {
-	HTTPPort          string
-	PostgresDSN       string
-	S3Endpoint        string
-	S3AccessKeyID     string
-	S3SecretKey       string
-	S3Bucket          string
-	S3Region          string
-	S3UsePathStyle    bool
-	ConverterEndpoint string
+	HTTPPort           string
+	PostgresDSN        string
+	S3Endpoint         string
+	S3AccessKeyID      string
+	S3SecretKey        string
+	S3Bucket           string
+	S3Region           string
+	S3UsePathStyle     bool
+	ConverterEndpoint  string
+	ArchiveJobsEnabled bool
 }
 
 // New returns a zero-valued Config. Callers must populate fields via
@@ -49,6 +50,9 @@ func (c *Config) FromEnv() *Config {
 		c.S3UsePathStyle = true
 	}
 	c.ConverterEndpoint = os.Getenv("CONVERTER_URL")
+	if v := strings.ToLower(os.Getenv("ARCHIVE_JOBS_ENABLED")); v == "true" || v == "1" {
+		c.ArchiveJobsEnabled = true
+	}
 	return c
 }
 

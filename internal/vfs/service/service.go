@@ -65,6 +65,8 @@ func NewCommandError(text string) *CommandError {
 type CommandResult struct {
 	Response  string `json:"response"`
 	Truncated bool   `json:"truncated,omitempty"`
+	JobID     string `json:"job_id,omitempty"`
+	Status    string `json:"status,omitempty"`
 }
 
 // BinaryResult holds streaming binary response data.
@@ -686,6 +688,9 @@ func (s *Service) EditFile(ctx context.Context, p, mode, oldText, newText string
 	if isBinaryNode(node) {
 		return errResult("edit_file: %s: Cannot edit binary file", normalized), nil
 	}
+	if node.BlobID != nil {
+		return errResult("edit_file: %s: Cannot edit blob-backed file; use write_file to replace", normalized), nil
+	}
 
 	switch mode {
 	case "replace_range":
@@ -1168,11 +1173,8 @@ func isBinaryNode(node *repository.VFSNode) bool {
 	if node == nil {
 		return false
 	}
-	if node.BlobID != nil {
-		mt := strings.ToLower(node.MIMEType)
-		if !strings.HasPrefix(mt, "text/") && mt != "application/json" && mt != "application/xml" {
-			return node.ContentText == ""
-		}
+	if node.BlobID != nil && node.ContentText == "" {
+		return true
 	}
 	return false
 }
@@ -1763,9 +1765,9 @@ func validateDocumentPairService(srcFmt, tgtFmt string) error {
 }
 
 // Duplicate format tables (local to service to avoid cross-package coupling).
-// maxSourceBlobBytes caps source blob reads at 500 MB to prevent
-// unbounded memory growth from blob storage reads.
-const maxSourceBlobBytes = 500 << 20
+// maxSourceBlobBytes caps source blob reads at 600 MiB to match
+// MaxZipTotalSizeBytes and keep archive paths coherent.
+const maxSourceBlobBytes = 600 << 20
 
 var docSourceFormats = map[string]bool{
 	"md": true, "markdown": true, "docx": true, "odt": true,

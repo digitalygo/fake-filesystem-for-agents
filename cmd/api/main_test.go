@@ -1,11 +1,13 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -29,6 +31,52 @@ type hRepo struct {
 	rootOK  bool
 	findErr error
 }
+
+// ── fake job repository for handler tests ───────────────────────────────────
+
+type fakeJobRepo struct {
+	jobs      map[string]*repository.JobRecord
+	findErr   error
+	createErr error
+}
+
+func (r *fakeJobRepo) CreateJob(_ context.Context, job *repository.JobRecord) error {
+	if r.createErr != nil {
+		return r.createErr
+	}
+	if r.jobs == nil {
+		r.jobs = map[string]*repository.JobRecord{}
+	}
+	job.ID = fmt.Sprintf("job-%d", len(r.jobs)+1)
+	cp := *job
+	r.jobs[job.ID] = &cp
+	return nil
+}
+func (r *fakeJobRepo) FindJob(_ context.Context, jobID string) (*repository.JobRecord, error) {
+	if r.findErr != nil {
+		return nil, r.findErr
+	}
+	j, ok := r.jobs[jobID]
+	if !ok {
+		return nil, nil
+	}
+	cp := *j
+	return &cp, nil
+}
+func (r *fakeJobRepo) ClaimNextPending(_ context.Context, _ string, _ time.Duration) (*repository.JobRecord, error) {
+	return nil, nil
+}
+func (r *fakeJobRepo) UpdateJob(_ context.Context, job *repository.JobRecord) error {
+	if r.jobs == nil {
+		r.jobs = map[string]*repository.JobRecord{}
+	}
+	r.jobs[job.ID] = job
+	return nil
+}
+
+var _ repository.JobRepository = (*fakeJobRepo)(nil)
+
+// ── rest of fake VFS repository ─────────────────────────────────────────────
 
 func (r *hRepo) Create(_ context.Context, node *repository.VFSNode) error {
 	if _, ok := r.nodes[node.AbsolutePath]; ok {
@@ -241,9 +289,10 @@ func (t *hTx) BeginTx(ctx context.Context) (repository.Tx, error) { return nil, 
 // ── fake blob store for handler tests ──────────────────────────────────────
 
 type hBlob struct {
-	data    map[string][]byte
-	pingErr error
-	openErr error
+	data          map[string][]byte
+	pingErr       error
+	openErr       error
+	tempUploadErr error
 }
 
 func (b *hBlob) Ping(_ context.Context) error { return b.pingErr }
@@ -271,6 +320,9 @@ func (b *hBlob) Open(_ context.Context, key string) (io.ReadCloser, error) {
 }
 func (b *hBlob) Delete(_ context.Context, _ string) error { return nil }
 func (b *hBlob) TempUpload(_ context.Context, d io.Reader, _ int64) (string, error) {
+	if b.tempUploadErr != nil {
+		return "", b.tempUploadErr
+	}
 	data, _ := io.ReadAll(d)
 	key := "tmp/aaaa/bbbb"
 	if b.data == nil {
@@ -297,17 +349,26 @@ func newTestHandler(t *testing.T) (*handler, http.Handler) {
 	}
 	blob := &hBlob{data: map[string][]byte{}}
 	svc := service.New(repo, blob)
-	h := &handler{svc: svc, repo: repo, blob: blob}
+	h := &handler{svc: svc, repo: repo, blob: blob, archiveEnabled: false, jobRepo: &fakeJobRepo{}}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.healthz)
 	mux.HandleFunc("GET /readyz", h.readyz)
-	mux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
-	mux.HandleFunc("POST /v1/filesystem/commands/", func(w http.ResponseWriter, r *http.Request) {
+
+	// Command and binary endpoints behind 10 MiB limit sub-mux.
+	cmdMux := http.NewServeMux()
+	cmdMux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
+	cmdMux.HandleFunc("POST /v1/filesystem/commands/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, service.CommandResult{Response: "missing command"})
 	})
-	mux.HandleFunc("GET /v1/filesystem/binary", h.binary)
-	wrapped := recoveryMiddleware(requestLogMiddleware(limitBodyMiddleware(mux, 10<<20)))
+	cmdMux.HandleFunc("GET /v1/filesystem/binary", h.binary)
+	mux.Handle("/", limitBodyMiddleware(cmdMux, 10<<20))
+
+	// Archive job routes (always registered for test coverage; upload-extract gets 100 MiB cap).
+	mux.HandleFunc("GET /v1/filesystem/archive/jobs/{job_id}", h.archiveJobStatus)
+	mux.Handle("POST /v1/filesystem/archive/jobs/upload-extract", limitBodyMiddleware(http.HandlerFunc(h.archiveUploadExtract), 600<<20))
+
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
 	return h, wrapped
 }
 
@@ -353,7 +414,7 @@ func TestHandlerReadyz_NotReady(t *testing.T) {
 	}
 	blob := &hBlob{data: map[string][]byte{}}
 	svc := service.New(repo, blob)
-	h := &handler{svc: svc, repo: repo, blob: blob}
+	h := &handler{svc: svc, repo: repo, blob: blob, archiveEnabled: false, jobRepo: &fakeJobRepo{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /readyz", h.readyz)
 	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
@@ -381,7 +442,7 @@ func TestHandlerReadyz_BlobDown(t *testing.T) {
 	}
 	blob := &hBlob{data: map[string][]byte{}, pingErr: fmt.Errorf("blob down")}
 	svc := service.New(repo, blob)
-	h := &handler{svc: svc, repo: repo, blob: blob}
+	h := &handler{svc: svc, repo: repo, blob: blob, archiveEnabled: false, jobRepo: &fakeJobRepo{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /readyz", h.readyz)
 	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
@@ -407,7 +468,7 @@ func TestHandlerReadyz_RootMissing(t *testing.T) {
 	}
 	blob := &hBlob{data: map[string][]byte{}}
 	svc := service.New(repo, blob)
-	h := &handler{svc: svc, repo: repo, blob: blob}
+	h := &handler{svc: svc, repo: repo, blob: blob, archiveEnabled: false, jobRepo: &fakeJobRepo{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /readyz", h.readyz)
 	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
@@ -644,7 +705,7 @@ func TestHandlerCommand_InfraError(t *testing.T) {
 	}
 	blob := &hBlob{data: map[string][]byte{}}
 	svc := service.New(repo, blob)
-	h := &handler{svc: svc, repo: repo, blob: blob}
+	h := &handler{svc: svc, repo: repo, blob: blob, archiveEnabled: false, jobRepo: &fakeJobRepo{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
 	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
@@ -670,7 +731,7 @@ func TestHandlerCommand_ServerError(t *testing.T) {
 	}
 	blob := &hBlob{data: map[string][]byte{}}
 	svc := service.New(repo, blob)
-	h := &handler{svc: svc, repo: repo, blob: blob}
+	h := &handler{svc: svc, repo: repo, blob: blob, archiveEnabled: false, jobRepo: &fakeJobRepo{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
 	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
@@ -1305,7 +1366,7 @@ func TestCommandHandler_InfraErrorSanitized(t *testing.T) {
 	}
 	blob := &hBlob{data: map[string][]byte{}}
 	svc := service.New(repo, blob)
-	h := &handler{svc: svc, repo: repo, blob: blob}
+	h := &handler{svc: svc, repo: repo, blob: blob, archiveEnabled: false, jobRepo: &fakeJobRepo{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
 	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
@@ -1415,7 +1476,7 @@ func TestHandlerReadyz_ConverterDown(t *testing.T) {
 	convClient := &convertFailConverter{}
 	svc.SetConverter(convClient)
 
-	h := &handler{svc: svc, repo: repo, blob: blob, converter: convClient}
+	h := &handler{svc: svc, repo: repo, blob: blob, converter: convClient, archiveEnabled: false, jobRepo: &fakeJobRepo{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /readyz", h.readyz)
 	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
@@ -1447,7 +1508,7 @@ func TestHandlerReadyz_ConverterOK(t *testing.T) {
 	convClient := &convertOKConverter{}
 	svc.SetConverter(convClient)
 
-	h := &handler{svc: svc, repo: repo, blob: blob, converter: convClient}
+	h := &handler{svc: svc, repo: repo, blob: blob, converter: convClient, archiveEnabled: false, jobRepo: &fakeJobRepo{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /readyz", h.readyz)
 	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
@@ -1507,6 +1568,9 @@ func (c *convertFailConverter) ConvertDocument(ctx context.Context, req converte
 func (c *convertFailConverter) ConvertMedia(ctx context.Context, req converter.MediaRequest) (*converter.ConvertResponse, error) {
 	return nil, fmt.Errorf("unreachable")
 }
+func (c *convertFailConverter) ExtractText(ctx context.Context, req converter.ExtractTextRequest) (*converter.ConvertResponse, error) {
+	return nil, fmt.Errorf("unreachable")
+}
 
 type convertOKConverter struct{}
 
@@ -1519,6 +1583,9 @@ func (c *convertOKConverter) ConvertDocument(ctx context.Context, req converter.
 func (c *convertOKConverter) ConvertMedia(ctx context.Context, req converter.MediaRequest) (*converter.ConvertResponse, error) {
 	return &converter.ConvertResponse{Data: []byte("ok"), ContentType: "application/octet-stream"}, nil
 }
+func (c *convertOKConverter) ExtractText(ctx context.Context, req converter.ExtractTextRequest) (*converter.ConvertResponse, error) {
+	return &converter.ConvertResponse{Data: []byte("extracted ok"), ContentType: "text/plain; charset=utf-8"}, nil
+}
 
 type convertErrConverter struct{ msg string }
 
@@ -1527,6 +1594,9 @@ func (c *convertErrConverter) ConvertDocument(ctx context.Context, req converter
 	return nil, fmt.Errorf("%s", c.msg)
 }
 func (c *convertErrConverter) ConvertMedia(ctx context.Context, req converter.MediaRequest) (*converter.ConvertResponse, error) {
+	return nil, fmt.Errorf("%s", c.msg)
+}
+func (c *convertErrConverter) ExtractText(ctx context.Context, req converter.ExtractTextRequest) (*converter.ConvertResponse, error) {
 	return nil, fmt.Errorf("%s", c.msg)
 }
 
@@ -1580,7 +1650,6 @@ func TestCopyBuffer_ReadError(t *testing.T) {
 	}
 }
 
-
 func TestHandlerBinary_HasFilename(t *testing.T) {
 	t.Parallel()
 	h, _ := newTestHandler(t)
@@ -1633,7 +1702,7 @@ func TestHandlerReadyz_RootError(t *testing.T) {
 	}
 	blob := &hBlob{data: map[string][]byte{}}
 	svc := service.New(repo, blob)
-	h := &handler{svc: svc, repo: repo, blob: blob}
+	h := &handler{svc: svc, repo: repo, blob: blob, archiveEnabled: false, jobRepo: &fakeJobRepo{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /readyz", h.readyz)
 	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
@@ -1712,7 +1781,7 @@ func TestHandlerReadyz_AllErrors(t *testing.T) {
 	convClient := &convertFailConverter{}
 	svc.SetConverter(convClient)
 
-	h := &handler{svc: svc, repo: repo, blob: blob, converter: convClient}
+	h := &handler{svc: svc, repo: repo, blob: blob, converter: convClient, archiveEnabled: false, jobRepo: &fakeJobRepo{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /readyz", h.readyz)
 	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
@@ -1991,13 +2060,13 @@ func TestHandlerReadyz_ConverterNil(t *testing.T) {
 		nodes: map[string]*repository.VFSNode{
 			"/": {ID: "root-id", AbsolutePath: "/", Name: "", Kind: domain.KindDirectory, CreatedAt: time.Now(), UpdatedAt: time.Now()},
 		},
-		blobs:   map[string]*repository.BlobRecord{},
-		rootOK:  true,
+		blobs:  map[string]*repository.BlobRecord{},
+		rootOK: true,
 	}
 	blob := &hBlob{data: map[string][]byte{}}
 	svc := service.New(repo, blob)
 	// converter is nil — should skip converter check.
-	h := &handler{svc: svc, repo: repo, blob: blob, converter: nil}
+	h := &handler{svc: svc, repo: repo, blob: blob, converter: nil, archiveEnabled: false, jobRepo: &fakeJobRepo{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /readyz", h.readyz)
 	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
@@ -2099,5 +2168,626 @@ func TestAbsPathValidator_Backslash(t *testing.T) {
 	// The validator checks for /../ and /./ and /.. and /. suffixes.
 	if msg := absPathValidator(`/a\b`); msg != "" {
 		t.Errorf("unexpected error for backslash path: %q", msg)
+	}
+}
+
+// ── archive job handler tests ──────────────────────────────────────────────
+
+func TestHandlerCommand_CreateZip_Disabled(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"source":"/src","destination":"/out.zip"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/create_zip", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	if !strings.Contains(cr.Response, "not enabled") {
+		t.Errorf("expected 'not enabled' message: %s", cr.Response)
+	}
+}
+
+func TestHandlerCommand_ExtractZip_Disabled(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	body := `{"source":"/src.zip","destination":"/out"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/extract_zip", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	if !strings.Contains(cr.Response, "not enabled") {
+		t.Errorf("expected 'not enabled' message: %s", cr.Response)
+	}
+}
+
+func TestHandlerCommand_CreateZip_Validation(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	// Relative source.
+	body := `{"source":"relative","destination":"/out.zip"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/create_zip", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for relative source, got %d", rec.Code)
+	}
+}
+
+func TestHandlerCommand_ExtractZip_Validation(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestHandler(t)
+	// Missing destination.
+	body := `{"source":"/src.zip"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/extract_zip", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for missing destination, got %d", rec.Code)
+	}
+}
+
+func TestHandlerCommand_CreateZip_Enabled(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	// Setup source file.
+	h.repo.(*hRepo).nodes["/a.txt"] = &repository.VFSNode{
+		AbsolutePath: "/a.txt", Kind: domain.KindFile, ContentText: "hello", Name: "a.txt",
+	}
+	body := `{"source":"/a.txt","destination":"/out.zip"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/create_zip", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	if cr.Response != "job enqueued" {
+		t.Errorf("expected 'job enqueued', got: %s", cr.Response)
+	}
+	if cr.JobID == "" {
+		t.Error("expected non-empty job_id")
+	}
+	if cr.Status != "pending" {
+		t.Errorf("expected status pending, got: %s", cr.Status)
+	}
+}
+
+func TestHandlerCommand_ExtractZip_Enabled(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	h.repo.(*hRepo).nodes["/src.zip"] = &repository.VFSNode{
+		AbsolutePath: "/src.zip", Kind: domain.KindFile, ContentText: "dummy", Name: "src.zip",
+	}
+	body := `{"source":"/src.zip","destination":"/outdir"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/extract_zip", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	if cr.Response != "job enqueued" {
+		t.Errorf("expected 'job enqueued', got: %s", cr.Response)
+	}
+	if cr.JobID == "" {
+		t.Error("expected non-empty job_id")
+	}
+	if cr.Status != "pending" {
+		t.Errorf("expected status pending, got: %s", cr.Status)
+	}
+}
+
+func TestHandlerArchiveJobStatus_NotFound(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/archive/jobs/nonexistent", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("expected 404, got %d", rec.Code)
+	}
+}
+
+func TestHandlerArchiveJobStatus_Found(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	// First enqueue a job.
+	h.repo.(*hRepo).nodes["/a.txt"] = &repository.VFSNode{
+		AbsolutePath: "/a.txt", Kind: domain.KindFile, ContentText: "hello", Name: "a.txt",
+	}
+	body := `{"source":"/a.txt","destination":"/out.zip"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/create_zip", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	// Extract job ID from structured response.
+	var cr service.CommandResult
+	json.Unmarshal(rec.Body.Bytes(), &cr)
+	jobID := cr.JobID
+
+	// Now poll.
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/filesystem/archive/jobs/"+jobID, nil)
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var jr map[string]any
+	json.Unmarshal(rec2.Body.Bytes(), &jr)
+	if jr["status"] != "pending" {
+		t.Errorf("expected status pending, got %v", jr["status"])
+	}
+}
+
+func TestHandlerArchiveUploadExtract_MissingFile(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	// Send multipart without a file.
+	body := `--boundary
+Content-Disposition: form-data; name="destination"
+
+/outdir
+--boundary--
+`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", strings.NewReader(body))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=boundary")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerArchiveUploadExtract_MissingDestination(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	// Send multipart with file but no destination.
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	part, _ := w.CreateFormFile("file", "test.zip")
+	part.Write([]byte("not a zip"))
+	w.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", &buf)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerArchiveUploadExtract_NotAZip(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	_ = w.WriteField("destination", "/outdir")
+	part, _ := w.CreateFormFile("file", "test.txt")
+	part.Write([]byte("not a zip"))
+	w.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", &buf)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerArchiveUploadExtract_InvalidDestination(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("destination", "relative/path")
+	part, _ := mw.CreateFormFile("file", "test.zip")
+	part.Write([]byte("PK"))
+	mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for relative destination, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerArchiveUploadExtract_NoZipExtension(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("destination", "/out")
+	part, _ := mw.CreateFormFile("file", "test.txt")
+	part.Write([]byte("not a zip"))
+	mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerArchivePolling_EmptyJobID(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	// Request with no job_id path value — routes to /archive/jobs/ which
+	// the Go 1.22+ mux treats as the catch-all handler, not {job_id}.
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/archive/jobs/", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	// Either 404 (pattern doesn't match) or whatever the handler returns.
+	// Just ensure no panic.
+	t.Logf("status: %d, body: %s", rec.Code, rec.Body.String())
+}
+
+func TestHandlerArchiveUploadExtract_Success(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	// Build a valid zip in memory.
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	w, _ := zw.Create("upload.txt")
+	w.Write([]byte("uploaded content"))
+	zw.Close()
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("destination", "/")
+	part, _ := mw.CreateFormFile("file", "upload.zip")
+	part.Write(zipBuf.Bytes())
+	mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Errorf("expected 202, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var ar archiveJobResponse
+	json.Unmarshal(rec.Body.Bytes(), &ar)
+	if ar.JobID == "" {
+		t.Error("expected non-empty job_id")
+	}
+	if ar.Status != "received" {
+		t.Errorf("expected received, got %s", ar.Status)
+	}
+}
+
+func TestHandlerArchiveUploadExtract_TooManyFiles(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("destination", "/")
+	part1, _ := mw.CreateFormFile("file", "a.zip")
+	part1.Write([]byte("PK"))
+	part2, _ := mw.CreateFormFile("file", "b.zip")
+	part2.Write([]byte("PK"))
+	mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for too many files, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerArchiveUploadExtract_Oversized(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("destination", "/")
+	// Write a file that exceeds the archive cap but fits under the body limit.
+	// Use MaxZipTotalSizeBytes+1 so the handler's size check fires.
+	part, _ := mw.CreateFormFile("file", "big.zip")
+	big := make([]byte, service.MaxZipTotalSizeBytes+1)
+	part.Write(big)
+	mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	// Note: httptest won't enforce MaxBytesReader the same way real servers do.
+	// The multipart body with large data works in tests.
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for oversized, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerArchiveJobStatus_FailedJob(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	// Insert a failed job directly.
+	fjr := h.jobRepo.(*fakeJobRepo)
+	fjr.jobs = map[string]*repository.JobRecord{}
+	id := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	fjr.jobs[id] = &repository.JobRecord{
+		ID:     id,
+		Kind:   domain.JobKindCreateZip,
+		Status: domain.JobStatusFailed,
+		ErrorText: "something went wrong",
+		ResultPayload: json.RawMessage(`{}`),
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/archive/jobs/"+id, nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rec.Code)
+	}
+	var jr map[string]any
+	json.Unmarshal(rec.Body.Bytes(), &jr)
+	if jr["status"] != "failed" {
+		t.Errorf("expected failed, got %v", jr["status"])
+	}
+	if jr["error"] != "something went wrong" {
+		t.Errorf("expected error text, got %v", jr["error"])
+	}
+}
+
+func TestHandlerArchiveJobStatus_Succeeded(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	fjr := h.jobRepo.(*fakeJobRepo)
+	fjr.jobs = map[string]*repository.JobRecord{}
+	id := "cccccccc-bbbb-cccc-dddd-eeeeeeeeeeee"
+	fjr.jobs[id] = &repository.JobRecord{
+		ID:            id,
+		Kind:          domain.JobKindCreateZip,
+		Status:        domain.JobStatusSucceeded,
+		ResultPayload: json.RawMessage(`{"summary":"ok","target_path":"/x.zip"}`),
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/archive/jobs/"+id, nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", rec.Code)
+	}
+	var jr map[string]any
+	json.Unmarshal(rec.Body.Bytes(), &jr)
+	if jr["status"] != "succeeded" {
+		t.Errorf("expected succeeded, got %v", jr["status"])
+	}
+}
+
+func TestHandlerArchiveUploadExtract_TraversalDest(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("destination", "/../escape")
+	part, _ := mw.CreateFormFile("file", "test.zip")
+	part.Write([]byte("PK"))
+	mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for traversal dest, got %d", rec.Code)
+	}
+}
+
+func TestHandlerCreateZip_UnknownCommand(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	body := `{"source":"/a.txt","destination":"/out.zip"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/commands/badcmd", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for unknown command, got %d", rec.Code)
+	}
+}
+
+func TestHandlerArchiveJobStatus_DBError(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	fjr := h.jobRepo.(*fakeJobRepo)
+	fjr.findErr = fmt.Errorf("db connection lost")
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/archive/jobs/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerArchiveUploadExtract_CreateJobError(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	fjr := h.jobRepo.(*fakeJobRepo)
+	fjr.createErr = fmt.Errorf("create job failed")
+
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	w, _ := zw.Create("a.txt")
+	w.Write([]byte("hello"))
+	zw.Close()
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("destination", "/")
+	part, _ := mw.CreateFormFile("file", "upload.zip")
+	part.Write(zipBuf.Bytes())
+	mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500 for CreateJob failure, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandlerArchiveUploadExtract_StageBlobError(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	bl := h.blob.(*hBlob)
+	bl.tempUploadErr = fmt.Errorf("blob temp upload failed")
+
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	w, _ := zw.Create("a.txt")
+	w.Write([]byte("hello"))
+	zw.Close()
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("destination", "/")
+	part, _ := mw.CreateFormFile("file", "upload.zip")
+	part.Write(zipBuf.Bytes())
+	mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	// Staging now happens in a background goroutine — the handler returns 202
+	// immediately and the job transitions to "failed" asynchronously.
+	if rec.Code != http.StatusAccepted {
+		t.Errorf("expected 202 for accepted upload, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Parse response to get job_id.
+	var ar struct {
+		Response string `json:"response"`
+		JobID    string `json:"job_id"`
+		Status   string `json:"status"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &ar); err != nil {
+		t.Fatalf("parse response: %v", err)
+	}
+	if ar.JobID == "" {
+		t.Fatal("expected non-empty job_id")
+	}
+	if ar.Status != string(domain.JobStatusReceived) {
+		t.Errorf("expected status 'received', got %q", ar.Status)
+	}
+
+	// Background goroutine should transition the job to "failed" after staging
+	// failure. Give it a short grace period.
+	deadline := time.Now().Add(5 * time.Second)
+	var job *repository.JobRecord
+	for time.Now().Before(deadline) {
+		job, _ = h.jobRepo.FindJob(context.Background(), ar.JobID)
+		if job != nil && job.Status == domain.JobStatusFailed {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if job == nil || job.Status != domain.JobStatusFailed {
+		if job != nil {
+			t.Errorf("expected job to be failed, got status=%s error=%s", job.Status, job.ErrorText)
+		} else {
+			t.Error("job not found")
+		}
+	}
+	if job != nil && job.ErrorText != "staging failed" {
+		t.Errorf("expected error 'staging failed', got %q", job.ErrorText)
+	}
+}
+
+func TestHandlerArchiveUploadExtract_InvalidMultipart(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	// Send invalid multipart content.
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", strings.NewReader("not multipart"))
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=bound")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for invalid multipart, got %d", rec.Code)
+	}
+}
+
+func TestHandlerArchiveUploadExtract_BadZipContent(t *testing.T) {
+	t.Parallel()
+	h, srv := newTestHandler(t)
+	h.archiveEnabled = true
+
+	// Send a .zip file with garbage content to hit the
+	// StageUploadedZipBlob CommandError branch.
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("destination", "/")
+	part, _ := mw.CreateFormFile("file", "corrupt.zip")
+	part.Write([]byte("garbage not a zip"))
+	mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

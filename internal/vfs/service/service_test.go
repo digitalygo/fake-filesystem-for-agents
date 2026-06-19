@@ -17,19 +17,20 @@ import (
 // ── test helpers ───────────────────────────────────────────────────────────
 
 type fakeRepo struct {
-	nodes      map[string]*repository.VFSNode
-	blobs      map[string]*repository.BlobRecord
-	createErr  error
-	findErr    error
-	updateErr  error
-	deleteErr  error
-	moveErr    error
-	listErr    error
-	descErr    error
-	pingErr    error
-	beginTxErr error
-	lockErr    error
-	blobRefs   map[string]bool
+	nodes         map[string]*repository.VFSNode
+	blobs         map[string]*repository.BlobRecord
+	createErr     error
+	findErr       error
+	updateErr     error
+	deleteErr     error
+	moveErr       error
+	listErr       error
+	descErr       error
+	pingErr       error
+	beginTxErr    error
+	lockErr       error
+	blobRefs      map[string]bool
+	createBlobErr error
 }
 
 func newFakeRepo() *fakeRepo {
@@ -194,6 +195,9 @@ func (r *fakeRepo) Root(_ context.Context) (*repository.VFSNode, error) {
 }
 
 func (r *fakeRepo) CreateBlob(_ context.Context, blob *repository.BlobRecord) error {
+	if r.createBlobErr != nil {
+		return r.createBlobErr
+	}
 	if r.blobs == nil {
 		r.blobs = map[string]*repository.BlobRecord{}
 	}
@@ -294,9 +298,12 @@ func (e *fakeErr) Error() string { return e.msg }
 // ── stub blob store ────────────────────────────────────────────────────────
 
 type fakeBlob struct {
-	putErr  error
-	pingErr error
-	store   map[string][]byte
+	putErr         error
+	pingErr        error
+	tempUploadErr  error
+	commitTempErr  error
+	store          map[string][]byte
+	seq            int
 }
 
 func newFakeBlob() *fakeBlob {
@@ -304,14 +311,22 @@ func newFakeBlob() *fakeBlob {
 }
 
 func (b *fakeBlob) TempUpload(_ context.Context, data io.Reader, size int64) (string, error) {
+	if b.tempUploadErr != nil {
+		return "", b.tempUploadErr
+	}
 	d, _ := io.ReadAll(data)
-	key := "tmp/aaaa/bbbb"
+	b.seq++
+	key := fmt.Sprintf("tmp/aaaa/%04d", b.seq)
 	b.store[key] = d
 	return key, nil
 }
 
 func (b *fakeBlob) CommitTemp(_ context.Context, _ string) (string, error) {
-	return "committed-key", nil
+	if b.commitTempErr != nil {
+		return "", b.commitTempErr
+	}
+	b.seq++
+	return fmt.Sprintf("committed-%04d", b.seq), nil
 }
 
 func (b *fakeBlob) AbortTemp(_ context.Context, _ string) error { return nil }
@@ -1802,6 +1817,30 @@ func TestEditFile_Binary(t *testing.T) {
 	}
 }
 
+func TestEditFile_BlobBackedWithText(t *testing.T) {
+	t.Parallel()
+	// Blob-backed nodes with extracted text (ContentText != "") look readable
+	// but must be rejected by edit_file to preserve blob authority.
+	repo := newFakeRepo()
+	blobID := "blob-1"
+	repo.nodes["/imported.pdf"] = &repository.VFSNode{
+		AbsolutePath: "/imported.pdf",
+		Kind:         domain.KindFile,
+		BlobID:       &blobID,
+		ContentText:  "extracted text from PDF",
+		MIMEType:     "application/pdf",
+	}
+	svc := service.New(repo, newFakeBlob())
+
+	result, err := svc.EditFile(context.Background(), "/imported.pdf", "replace_range", "extracted", "modified")
+	if err != nil {
+		t.Fatalf("EditFile blob-backed: %v", err)
+	}
+	if !strings.Contains(result.Response, "Cannot edit blob-backed") {
+		t.Errorf("expected 'Cannot edit blob-backed', got %q", result.Response)
+	}
+}
+
 func TestGlob_FileMatch(t *testing.T) {
 	t.Parallel()
 	repo := newFakeRepo()
@@ -2812,6 +2851,11 @@ func (c *fakeConverter) ConvertMedia(ctx context.Context, req converter.MediaReq
 		ct = "application/octet-stream"
 	}
 	return &converter.ConvertResponse{Data: c.mediaResult, ContentType: ct}, nil
+}
+
+func (c *fakeConverter) ExtractText(ctx context.Context, req converter.ExtractTextRequest) (*converter.ConvertResponse, error) {
+	// Default: return extracted text as plain text.
+	return &converter.ConvertResponse{Data: []byte("extracted: " + req.SourceFormat), ContentType: "text/plain; charset=utf-8"}, nil
 }
 
 // ── ConvertFile tests ───────────────────────────────────────────────────────
@@ -3904,9 +3948,6 @@ func TestConvertFile_InvalidTemplatePath(t *testing.T) {
 	}
 }
 
-
-
-
 // ── Mv/Cp coverage gap tests ────────────────────────────────────────────────
 
 func TestMv_OverwriteBeginTxError(t *testing.T) {
@@ -3990,8 +4031,8 @@ type commitErrTx struct {
 	*fakeTx
 }
 
-func (t *commitErrTx) Commit(_ context.Context) error { return fmt.Errorf("commit error") }
-func (t *commitErrTx) Rollback(_ context.Context) error { return nil }
+func (t *commitErrTx) Commit(_ context.Context) error                   { return fmt.Errorf("commit error") }
+func (t *commitErrTx) Rollback(_ context.Context) error                 { return nil }
 func (t *commitErrTx) BeginTx(_ context.Context) (repository.Tx, error) { return nil, nil }
 
 func TestCp_DirCopyCreateError(t *testing.T) {
@@ -4007,8 +4048,6 @@ func TestCp_DirCopyCreateError(t *testing.T) {
 		t.Fatal("expected infrastructure error from dir create failure")
 	}
 }
-
-
 
 func TestCp_DirCopyCommitError(t *testing.T) {
 	t.Parallel()
@@ -4038,10 +4077,6 @@ func TestMv_SrcFindErrorDuringOverwrite(t *testing.T) {
 	}
 }
 
-
-
-
-
 // ── LSPath FindByPath error test ────────────────────────────────────────────
 
 func TestLSPath_FindByPathError(t *testing.T) {
@@ -4055,7 +4090,6 @@ func TestLSPath_FindByPathError(t *testing.T) {
 		t.Fatal("expected infrastructure error from FindByPath failure")
 	}
 }
-
 
 // ── Cp LockScope error test ────────────────────────────────────────────────
 
@@ -4100,6 +4134,10 @@ func (c *fakeConverterWithCallback) ConvertMedia(ctx context.Context, req conver
 		c.docCallback()
 	}
 	return &converter.ConvertResponse{Data: c.docResult, ContentType: "application/octet-stream"}, nil
+}
+
+func (c *fakeConverterWithCallback) ExtractText(ctx context.Context, req converter.ExtractTextRequest) (*converter.ConvertResponse, error) {
+	return &converter.ConvertResponse{Data: []byte("extracted"), ContentType: "text/plain; charset=utf-8"}, nil
 }
 
 func TestConvertFile_DestinationDeletedDuringConversion_Overwrite(t *testing.T) {

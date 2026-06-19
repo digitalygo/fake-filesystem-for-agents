@@ -2,6 +2,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,9 +23,38 @@ import (
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/config"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/db"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/httpserver"
+	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/domain"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/repository"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/service"
 )
+
+// ── test seams for run() ───────────────────────────────────────────────────
+
+var (
+	dbConnectFn   = dbConnect
+	blobStoreFn   = blobStore
+	notifySigFn   = signal.Notify
+	listenServeFn = listenAndServe
+	closePoolFn   = closePool
+)
+
+func closePool(p *db.Pool) {
+	p.Close()
+}
+
+func dbConnect(ctx context.Context, dsn string) (*db.Pool, error) {
+	return db.Connect(ctx, db.DefaultConfig(dsn))
+}
+
+func blobStore(ctx context.Context, cfg blob.S3Config) (blob.Store, error) {
+	return blob.NewS3Store(ctx, cfg)
+}
+
+func listenAndServe(srv *httpserver.Server, ctx context.Context) error {
+	return srv.ListenAndServe(ctx)
+}
+
+// ── entrypoint ─────────────────────────────────────────────────────────────
 
 func main() {
 	os.Exit(run())
@@ -39,12 +70,12 @@ func run() int {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	pool, err := db.Connect(ctx, db.DefaultConfig(cfg.PostgresDSN))
+	pool, err := dbConnectFn(ctx, cfg.PostgresDSN)
 	if err != nil {
 		slog.Error("db connect", "error", err)
 		return 1
 	}
-	defer pool.Close()
+	defer closePoolFn(pool)
 
 	s3Cfg := blob.S3Config{
 		Endpoint:     cfg.S3Endpoint,
@@ -54,13 +85,14 @@ func run() int {
 		Region:       cfg.S3Region,
 		UsePathStyle: cfg.S3UsePathStyle,
 	}
-	store, err := blob.NewS3Store(ctx, s3Cfg)
+	store, err := blobStoreFn(ctx, s3Cfg)
 	if err != nil {
 		slog.Error("blob store init", "error", err)
 		return 1
 	}
 
 	repo := repository.NewPostgres(pool)
+	jobRepo := repository.NewPostgresJobRepo(pool)
 	svc := service.New(repo, store)
 	var convClient converter.Converter
 	if cfg.ConverterEndpoint != "" {
@@ -69,41 +101,60 @@ func run() int {
 	}
 
 	mux := http.NewServeMux()
-	h := &handler{svc: svc, repo: repo, blob: store, converter: convClient}
+	h := &handler{
+		svc:            svc,
+		repo:           repo,
+		blob:           store,
+		converter:      convClient,
+		archiveEnabled: cfg.ArchiveJobsEnabled,
+		jobRepo:        jobRepo,
+	}
 
 	// Operational endpoints.
 	mux.HandleFunc("GET /healthz", h.healthz)
 	mux.HandleFunc("GET /readyz", h.readyz)
 
-	// Command endpoint.
-	mux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
-	// Catch requests to POST /v1/filesystem/commands/ without a command name.
-	mux.HandleFunc("POST /v1/filesystem/commands/", func(w http.ResponseWriter, r *http.Request) {
+	// Command and binary endpoints — 10 MiB body limit.
+	cmdMux := http.NewServeMux()
+	cmdMux.HandleFunc("POST /v1/filesystem/commands/{command}", h.command)
+	cmdMux.HandleFunc("POST /v1/filesystem/commands/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, service.CommandResult{Response: "missing command"})
 	})
+	cmdMux.HandleFunc("GET /v1/filesystem/binary", h.binary)
+	mux.Handle("/", limitBodyMiddleware(cmdMux, 10<<20)) // catch-all for command/binary routes
 
-	// Binary download endpoint.
-	mux.HandleFunc("GET /v1/filesystem/binary", h.binary)
+	// Archive job routes (gated) — separate body limits.
+	if cfg.ArchiveJobsEnabled {
+		mux.HandleFunc("GET /v1/filesystem/archive/jobs/{job_id}", h.archiveJobStatus)
+		mux.Handle("POST /v1/filesystem/archive/jobs/upload-extract", limitBodyMiddleware(http.HandlerFunc(h.archiveUploadExtract), 600<<20))
+	}
 
-	wrapped := recoveryMiddleware(requestLogMiddleware(limitBodyMiddleware(mux, 10<<20))) // 10 MiB
+	wrapped := recoveryMiddleware(requestLogMiddleware(mux))
 
 	srv := httpserver.New("0.0.0.0", cfg.HTTPPort, wrapped)
-	srv.SetReady()
-
-	slog.Info("starting server", "addr", "0.0.0.0:"+cfg.HTTPPort)
 
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	defer shutdownCancel()
 
+	// Start archive worker if enabled.
+	if cfg.ArchiveJobsEnabled {
+		worker := service.NewArchiveWorker(jobRepo, svc)
+		go worker.Run(shutdownCtx)
+	}
+
+	srv.SetReady()
+
+	slog.Info("starting server", "addr", "0.0.0.0:"+cfg.HTTPPort)
+
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	notifySigFn(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
 	go func() {
 		<-sigCh
 		shutdownCancel()
 	}()
 
-	if err := srv.ListenAndServe(shutdownCtx); err != nil && err != http.ErrServerClosed {
+	if err := listenServeFn(srv, shutdownCtx); err != nil && err != http.ErrServerClosed {
 		slog.Error("server error", "error", err)
 		return 1
 	}
@@ -114,10 +165,12 @@ func run() int {
 // ── handler ────────────────────────────────────────────────────────────────
 
 type handler struct {
-	svc       *service.Service
-	repo      repository.Repository
-	blob      blob.Store
-	converter converter.Converter
+	svc            *service.Service
+	repo           repository.Repository
+	blob           blob.Store
+	converter      converter.Converter
+	archiveEnabled bool
+	jobRepo        repository.JobRepository
 }
 
 // ── operational endpoints ──────────────────────────────────────────────────
@@ -276,6 +329,12 @@ func (h *handler) command(w http.ResponseWriter, r *http.Request) {
 			StartTime:    req.StartTime,
 			Duration:     req.Duration,
 		})
+	case "create_zip", "extract_zip":
+		if !h.archiveEnabled {
+			result = service.CommandResult{Response: "archive jobs are not enabled"}
+		} else {
+			result, err = h.enqueueArchiveJob(r.Context(), cmd, &req)
+		}
 	default:
 		writeJSON(w, http.StatusBadRequest, service.CommandResult{Response: "unknown command: " + cmd})
 		return
@@ -498,6 +557,13 @@ func validateRequestFields(req *CommandRequest, cmd string) error {
 				return errors.New(msg)
 			}
 		}
+	case "create_zip", "extract_zip":
+		if msg := absPathValidatorRequired(req.Source, "source"); msg != "" {
+			return errors.New(msg)
+		}
+		if msg := absPathValidatorRequired(req.Destination, "destination"); msg != "" {
+			return errors.New(msg)
+		}
 	}
 	return nil
 }
@@ -525,4 +591,232 @@ func applyServerCaps(req *CommandRequest) {
 	if req.Limit <= 0 || req.Limit > grepMaxLimit {
 		req.Limit = grepMaxLimit
 	}
+}
+
+// ── archive job endpoints ───────────────────────────────────────────────────
+
+type archiveJobResponse struct {
+	Response string `json:"response"`
+	JobID    string `json:"job_id,omitempty"`
+	Status   string `json:"status,omitempty"`
+}
+
+func (h *handler) archiveJobStatus(w http.ResponseWriter, r *http.Request) {
+	jobID := r.PathValue("job_id")
+	if jobID == "" {
+		writeJSON(w, http.StatusBadRequest, archiveJobResponse{Response: "missing job_id"})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	job, err := h.jobRepo.FindJob(ctx, jobID)
+	if err != nil {
+		slog.Error("archive job status: db error", "job_id", jobID, "error", err)
+		writeJSON(w, http.StatusInternalServerError, archiveJobResponse{Response: "internal server error"})
+		return
+	}
+	if job == nil {
+		writeJSON(w, http.StatusNotFound, archiveJobResponse{Response: "job not found"})
+		return
+	}
+
+	resp := archiveJobResponse{
+		Response: "job found",
+		JobID:    job.ID,
+		Status:   string(job.Status),
+	}
+
+	// Include result body for terminal states.
+	result := map[string]any{
+		"response": resp.Response,
+		"job_id":   resp.JobID,
+		"status":   resp.Status,
+	}
+	if job.ErrorText != "" {
+		result["error"] = job.ErrorText
+	}
+	if len(job.ResultPayload) > 0 {
+		var rp any
+		if err := json.Unmarshal(job.ResultPayload, &rp); err == nil {
+			result["result"] = rp
+		}
+	}
+
+	statusCode := http.StatusOK
+	writeJSON(w, statusCode, result)
+}
+
+func (h *handler) archiveUploadExtract(w http.ResponseWriter, r *http.Request) {
+	// Parse multipart form. Limit to archive cap for safety.
+	// (body limit is applied separately via per-route middleware).
+	if err := r.ParseMultipartForm(600 << 20); err != nil {
+		// Clean up any temp files from a partially parsed form.
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+		writeJSON(w, http.StatusBadRequest, archiveJobResponse{Response: "invalid multipart form: " + err.Error()})
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+
+	destDir := r.FormValue("destination")
+	if destDir == "" {
+		writeJSON(w, http.StatusBadRequest, archiveJobResponse{Response: "destination is required"})
+		return
+	}
+	if msg := absPathValidator(destDir); msg != "" {
+		writeJSON(w, http.StatusBadRequest, archiveJobResponse{Response: msg})
+		return
+	}
+
+	// Accept exactly one uploaded file.
+	files := r.MultipartForm.File["file"]
+	if len(files) != 1 {
+		writeJSON(w, http.StatusBadRequest, archiveJobResponse{Response: "exactly one file is required"})
+		return
+	}
+
+	fileHeader := files[0]
+	if !strings.HasSuffix(strings.ToLower(fileHeader.Filename), ".zip") {
+		writeJSON(w, http.StatusBadRequest, archiveJobResponse{Response: "only .zip files are accepted"})
+		return
+	}
+
+	f, err := fileHeader.Open()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, archiveJobResponse{Response: "internal server error"})
+		return
+	}
+
+	zipData, err := io.ReadAll(io.LimitReader(f, service.MaxZipTotalSizeBytes+1))
+	f.Close()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, archiveJobResponse{Response: "internal server error"})
+		return
+	}
+	if int64(len(zipData)) > service.MaxZipTotalSizeBytes {
+		writeJSON(w, http.StatusBadRequest, archiveJobResponse{Response: "uploaded file exceeds size limit"})
+		return
+	}
+
+	// Validate that the payload is a readable zip — fail fast before queueing.
+	if _, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData))); err != nil {
+		writeJSON(w, http.StatusBadRequest, archiveJobResponse{Response: "archive: invalid zip data: " + err.Error()})
+		return
+	}
+
+	// Create job immediately with "received" status. The worker only claims
+	// "pending" jobs, so this job is invisible until the background goroutine
+	// finishes staging and transitions it to "pending".
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	job := &repository.JobRecord{
+		Kind:           domain.JobKindUploadExtract,
+		Status:         domain.JobStatusReceived,
+		RequestPayload: json.RawMessage(`{}`),
+	}
+	if err := h.jobRepo.CreateJob(ctx, job); err != nil {
+		slog.Error("archive upload-extract: create job failed", "error", err)
+		writeJSON(w, http.StatusInternalServerError, archiveJobResponse{Response: "internal server error"})
+		return
+	}
+
+	// Respond 202 immediately — the caller gets the job_id right now.
+	writeJSON(w, http.StatusAccepted, archiveJobResponse{
+		Response: "job enqueued",
+		JobID:    job.ID,
+		Status:   string(domain.JobStatusReceived),
+	})
+
+	// Stage zip to blob storage and transition to "pending" asynchronously.
+	// The worker (via ClaimNextPending) reclaims stale "received" jobs after
+	// 5 minutes so a crash between the 202 response and the staging update
+	// does not leave a job stuck forever.
+	//
+	// Terminal-state UpdateJob calls use a fresh context so staging timeout
+	// or cancellation never blocks the job from reaching pending/failed.
+	go func() {
+		slog.Info("archive upload-extract: background staging started", "job_id", job.ID)
+
+		bgCtx, bgCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer bgCancel()
+
+		stagingToken, err := h.svc.StageUploadedZipBlob(bgCtx, zipData)
+		if err != nil {
+			slog.Error("archive upload-extract: background staging failed", "job_id", job.ID, "error", err)
+			// Update to failed with a fresh context so staging timeout
+			// does not prevent the terminal-state write.
+			failCtx, failCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer failCancel()
+			_ = h.jobRepo.UpdateJob(failCtx, &repository.JobRecord{
+				ID:             job.ID,
+				Status:         domain.JobStatusFailed,
+				ErrorText:      "staging failed",
+				RequestPayload: json.RawMessage(`{}`),
+				ResultPayload:  json.RawMessage(`{}`),
+			})
+			return
+		}
+
+		payload, _ := json.Marshal(map[string]string{
+			"staging_token": stagingToken,
+			"destination":   destDir,
+		})
+		// Update to pending with a fresh context.
+		pendCtx, pendCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer pendCancel()
+		err = h.jobRepo.UpdateJob(pendCtx, &repository.JobRecord{
+			ID:             job.ID,
+			Status:         domain.JobStatusPending,
+			RequestPayload: payload,
+			ResultPayload:  json.RawMessage(`{}`),
+		})
+		if err != nil {
+			slog.Error("archive upload-extract: background update to pending failed", "job_id", job.ID, "error", err)
+			return
+		}
+		slog.Info("archive upload-extract: background staging completed", "job_id", job.ID)
+	}()
+}
+
+func (h *handler) enqueueArchiveJob(ctx context.Context, cmd string, req *CommandRequest) (service.CommandResult, error) {
+	payload, err := json.Marshal(map[string]string{
+		"source":      req.Source,
+		"destination": req.Destination,
+	})
+	if err != nil {
+		return service.CommandResult{}, fmt.Errorf("enqueue: %w", err)
+	}
+
+	var kind domain.JobKind
+	switch cmd {
+	case "create_zip":
+		kind = domain.JobKindCreateZip
+	case "extract_zip":
+		kind = domain.JobKindExtractZip
+	default:
+		return service.CommandResult{}, fmt.Errorf("enqueue: unknown archive command %q", cmd)
+	}
+
+	job := &repository.JobRecord{
+		Kind:           kind,
+		Status:         domain.JobStatusPending,
+		RequestPayload: payload,
+	}
+	if err := h.jobRepo.CreateJob(ctx, job); err != nil {
+		return service.CommandResult{}, fmt.Errorf("enqueue: create job: %w", err)
+	}
+
+	return service.CommandResult{
+		Response: "job enqueued",
+		JobID:    job.ID,
+		Status:   string(domain.JobStatusPending),
+	}, nil
 }

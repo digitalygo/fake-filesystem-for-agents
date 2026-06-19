@@ -122,6 +122,36 @@ func TestFromEnv_ConverterEmpty(t *testing.T) {
 	}
 }
 
+func TestFromEnv_ArchiveJobsEnabled(t *testing.T) {
+	// Not parallel: modifies environment.
+	os.Setenv("ARCHIVE_JOBS_ENABLED", "true")
+	defer os.Unsetenv("ARCHIVE_JOBS_ENABLED")
+
+	c := config.New().FromEnv()
+	if !c.ArchiveJobsEnabled {
+		t.Error("ArchiveJobsEnabled should be true")
+	}
+}
+
+func TestFromEnv_ArchiveJobsDisabled(t *testing.T) {
+	// Not parallel: modifies environment.
+	os.Setenv("ARCHIVE_JOBS_ENABLED", "false")
+	defer os.Unsetenv("ARCHIVE_JOBS_ENABLED")
+
+	c := config.New().FromEnv()
+	if c.ArchiveJobsEnabled {
+		t.Error("ArchiveJobsEnabled should be false")
+	}
+}
+
+func TestFromEnv_ArchiveJobsDefaultsFalse(t *testing.T) {
+	// Ensure the default (unset) is false.
+	c := config.New().FromEnv()
+	if c.ArchiveJobsEnabled {
+		t.Error("ArchiveJobsEnabled should default to false")
+	}
+}
+
 func TestFromEnv_ThenValidate_Passes(t *testing.T) {
 	// Not parallel: modifies environment.
 	os.Setenv("HTTP_PORT", "8080")

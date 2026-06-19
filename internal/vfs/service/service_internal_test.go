@@ -39,6 +39,44 @@ func TestIsBinaryNode_NoBlob(t *testing.T) {
 	}
 }
 
+func TestIsBinaryNode_BlobWithEmptyText(t *testing.T) {
+	// Blob-backed node with empty ContentText is always binary,
+	// even if MIME looks text-like.
+	blobID := "b-1"
+	node := &repository.VFSNode{
+		BlobID:      &blobID,
+		MIMEType:    "text/html",
+		ContentText: "",
+	}
+	if !isBinaryNode(node) {
+		t.Error("isBinaryNode with BlobID and empty ContentText should return true")
+	}
+
+	node.MIMEType = "application/json"
+	if !isBinaryNode(node) {
+		t.Error("isBinaryNode with BlobID and empty ContentText should return true (json)")
+	}
+
+	node.MIMEType = "text/plain"
+	if !isBinaryNode(node) {
+		t.Error("isBinaryNode with BlobID and empty ContentText should return true (text/plain)")
+	}
+}
+
+func TestIsBinaryNode_BlobWithExtractedText(t *testing.T) {
+	// Blob-backed node with non-empty ContentText (extracted from document)
+	// should NOT be considered binary — read_file and grep can use it.
+	blobID := "b-1"
+	node := &repository.VFSNode{
+		BlobID:      &blobID,
+		MIMEType:    "application/pdf",
+		ContentText: "extracted text from PDF",
+	}
+	if isBinaryNode(node) {
+		t.Error("isBinaryNode with BlobID and non-empty ContentText should return false")
+	}
+}
+
 func TestValidateDocumentPairService_UnsupportedSource(t *testing.T) {
 	err := validateDocumentPairService("exe", "pdf")
 	if err == nil {
