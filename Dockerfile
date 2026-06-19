@@ -25,7 +25,7 @@ ENTRYPOINT ["/usr/local/bin/migrate"]
 
 # ── converter (internal sidecar target) ────────────────────────────────────
 FROM alpine:3.22@sha256:310c62b5e7ca5b08167e4384c68db0fd2905dd9c7493756d356e893909057601 AS converter
-RUN apk add --no-cache ca-certificates tzdata wget pandoc-cli ffmpeg typst
+RUN apk add --no-cache ca-certificates tzdata wget pandoc-cli ffmpeg typst poppler-utils
 COPY --from=builder /build/converter /usr/local/bin/converter
 USER 65534:65534
 ENTRYPOINT ["/usr/local/bin/converter"]

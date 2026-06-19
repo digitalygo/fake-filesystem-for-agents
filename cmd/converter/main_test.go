@@ -44,6 +44,8 @@ func prepFakeBin(t *testing.T) string {
 	makeFakeFfmpeg(t, tmpDir, ext)
 	// Fake typst: just a dummy that does nothing (needs to exist on PATH for readyz).
 	makeFakeTypst(t, tmpDir, ext)
+	// Fake pdftotext: just a dummy that echoes input to stdout (needs to exist on PATH for readyz).
+	makeFakePdftotext(t, tmpDir, ext)
 
 	// Prepend tmpDir to PATH
 	origPath := os.Getenv("PATH")
@@ -83,8 +85,12 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-if [ -n "$input" ] && [ -n "$output" ] && [ -f "$input" ]; then
-  cp "$input" "$output"
+if [ -n "$input" ] && [ -f "$input" ]; then
+  if [ -n "$output" ]; then
+    cp "$input" "$output"
+  else
+    cat "$input"
+  fi
 fi
 `
 	}
@@ -194,6 +200,39 @@ exit 0
 	}
 }
 
+func makeFakePdftotext(t *testing.T, dir, ext string) {
+	t.Helper()
+	var script string
+	if ext == ".bat" {
+		script = `@echo off
+exit /b 0
+`
+	} else {
+		script = `#!/bin/sh
+# Fake pdftotext: exits 0 for -v flag; otherwise copies input file to stdout.
+if [ "$1" = "-v" ]; then
+  exit 0
+fi
+input=""
+for arg in "$@"; do
+  case "$arg" in
+    -*) ;;
+    -) ;;
+    *) input="$arg" ;;
+  esac
+done
+if [ -n "$input" ] && [ -f "$input" ]; then
+  cat "$input"
+fi
+exit 0
+`
+	}
+	path := filepath.Join(dir, "pdftotext"+ext)
+	if err := os.WriteFile(path, []byte(script), 0755); err != nil {
+		t.Fatalf("write fake pdftotext: %v", err)
+	}
+}
+
 // makeFailingPandocError replaces the pandoc binary with one that exits non-zero.
 func makeFailingPandocError(t *testing.T, dir, ext string) {
 	t.Helper()
@@ -293,8 +332,8 @@ func TestReadyz_MissingAll(t *testing.T) {
 		t.Errorf("expected 'not ready', got %v", body["status"])
 	}
 	missing, _ := body["missing"].([]any)
-	if len(missing) != 3 {
-		t.Errorf("expected 3 missing, got %d: %v", len(missing), missing)
+	if len(missing) != 4 {
+		t.Errorf("expected 4 missing, got %d: %v", len(missing), missing)
 	}
 }
 
@@ -327,8 +366,8 @@ func TestReadyz_OneMissing(t *testing.T) {
 	var body map[string]any
 	json.Unmarshal(rec.Body.Bytes(), &body)
 	missing, _ := body["missing"].([]any)
-	if len(missing) != 2 {
-		t.Errorf("expected 2 missing (pandoc, ffmpeg), got %d: %v", len(missing), missing)
+	if len(missing) != 3 {
+		t.Errorf("expected 3 missing (pandoc, ffmpeg, pdftotext), got %d: %v", len(missing), missing)
 	}
 }
 
@@ -1329,9 +1368,9 @@ func TestMediaParamsFromForm_InvalidInts(t *testing.T) {
 	t.Parallel()
 
 	body, ct := newMediaMultipart(t, []byte("data"), "mp4", "webm", map[string]string{
-		"width":  "abc",
-		"height": "notanumber",
-		"crf":    "xyz",
+		"width":    "abc",
+		"height":   "notanumber",
+		"crf":      "xyz",
 		"channels": "two",
 	})
 	req := httptest.NewRequest(http.MethodPost, "/media/convert", body)
@@ -1747,8 +1786,6 @@ func buildMultipartWithoutSource(t *testing.T, fields map[string]string) multipa
 	}
 	return multipartBody{body: &buf, contentType: w.FormDataContentType()}
 }
-
-
 
 // ── xlsx / multipart error tests ───────────────────────────────────────────
 
@@ -2738,9 +2775,9 @@ func TestCheckOutputSize_FileNotExists(t *testing.T) {
 func TestJsonEscape(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name string
+		name  string
 		input string
-		want string
+		want  string
 	}{
 		{name: "plain string", input: "hello", want: "hello"},
 		{name: "double quote", input: `he"llo`, want: `he\"llo`},
@@ -2892,5 +2929,231 @@ func TestHandleDocumentConvert_XlsxToDocx(t *testing.T) {
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// ── document text extraction tests ───────────────────────────────────────────
+
+// newExtractTextMultipart builds a multipart request for the text extraction endpoint.
+func newExtractTextMultipart(t *testing.T, srcData []byte, srcFmt string) (io.Reader, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+
+	srcPart, err := w.CreateFormFile("source", "source."+srcFmt)
+	if err != nil {
+		t.Fatalf("create source part: %v", err)
+	}
+	if _, err := srcPart.Write(srcData); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+
+	if err := w.WriteField("source_format", srcFmt); err != nil {
+		t.Fatalf("write source_format: %v", err)
+	}
+
+	if err := w.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+	return &buf, w.FormDataContentType()
+}
+
+func TestHandleDocumentExtractText_PDF(t *testing.T) {
+	prepFakeBin(t)
+
+	body, ct := newExtractTextMultipart(t, []byte("Fake PDF content"), "pdf")
+	req := httptest.NewRequest(http.MethodPost, "/document/extract-text", body)
+	req.Header.Set("Content-Type", ct)
+	rec := httptest.NewRecorder()
+
+	handleDocumentExtractText(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Errorf("expected text/plain content type, got %s", ct)
+	}
+	// Fake pdftotext copies source to output.
+	if !bytes.Contains(rec.Body.Bytes(), []byte("Fake PDF content")) {
+		t.Errorf("expected extracted text, got %q", rec.Body.String())
+	}
+}
+
+func TestHandleDocumentExtractText_Docx(t *testing.T) {
+	prepFakeBin(t)
+
+	body, ct := newExtractTextMultipart(t, []byte("Fake DOCX binary"), "docx")
+	req := httptest.NewRequest(http.MethodPost, "/document/extract-text", body)
+	req.Header.Set("Content-Type", ct)
+	rec := httptest.NewRecorder()
+
+	handleDocumentExtractText(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandleDocumentExtractText_Html(t *testing.T) {
+	prepFakeBin(t)
+
+	body, ct := newExtractTextMultipart(t, []byte("<html>hello</html>"), "html")
+	req := httptest.NewRequest(http.MethodPost, "/document/extract-text", body)
+	req.Header.Set("Content-Type", ct)
+	rec := httptest.NewRecorder()
+
+	handleDocumentExtractText(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandleDocumentExtractText_UnsupportedFormat(t *testing.T) {
+	prepFakeBin(t)
+
+	body, ct := newExtractTextMultipart(t, []byte("data"), "exe")
+	req := httptest.NewRequest(http.MethodPost, "/document/extract-text", body)
+	req.Header.Set("Content-Type", ct)
+	rec := httptest.NewRecorder()
+
+	handleDocumentExtractText(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	assertJSONErrorContains(t, rec, "unsupported format for text extraction")
+}
+
+func TestHandleDocumentExtractText_MissingSource(t *testing.T) {
+	prepFakeBin(t)
+
+	// Multipart without source file.
+	body := buildMultipartWithoutSource(t, map[string]string{"source_format": "pdf"})
+	req := httptest.NewRequest(http.MethodPost, "/document/extract-text", body.body)
+	req.Header.Set("Content-Type", body.contentType)
+	rec := httptest.NewRecorder()
+
+	handleDocumentExtractText(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	assertJSONErrorContains(t, rec, "missing source file")
+}
+
+func TestHandleDocumentExtractText_MissingFormat(t *testing.T) {
+	prepFakeBin(t)
+
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	srcPart, _ := w.CreateFormFile("source", "source.pdf")
+	srcPart.Write([]byte("data"))
+	// No source_format field.
+	w.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/document/extract-text", &buf)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	rec := httptest.NewRecorder()
+
+	handleDocumentExtractText(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+	}
+	assertJSONErrorContains(t, rec, "source_format is required")
+}
+
+func TestHandleDocumentExtractText_MethodNotAllowed(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/document/extract-text", nil)
+	rec := httptest.NewRecorder()
+
+	handleDocumentExtractText(rec, req)
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("expected 405, got %d", rec.Code)
+	}
+}
+
+func TestHandleDocumentExtractText_Xlsx(t *testing.T) {
+	prepFakeBin(t)
+
+	xlsxData := buildMinimalXLSX(t, [][]string{
+		{"Name", "Age"},
+		{"Alice", "30"},
+	})
+	body, ct := newExtractTextMultipart(t, xlsxData, "xlsx")
+	req := httptest.NewRequest(http.MethodPost, "/document/extract-text", body)
+	req.Header.Set("Content-Type", ct)
+	rec := httptest.NewRecorder()
+
+	handleDocumentExtractText(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandleDocumentExtractText_BadXlsxReturns400(t *testing.T) {
+	prepFakeBin(t)
+
+	body, ct := newExtractTextMultipart(t, []byte("not a valid xlsx zip"), "xlsx")
+	req := httptest.NewRequest(http.MethodPost, "/document/extract-text", body)
+	req.Header.Set("Content-Type", ct)
+	rec := httptest.NewRecorder()
+
+	handleDocumentExtractText(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for invalid xlsx, got %d: %s", rec.Code, rec.Body.String())
+	}
+	assertJSONErrorContains(t, rec, "cannot read xlsx")
+}
+
+func TestHandleDocumentExtractText_PandocError(t *testing.T) {
+	dir := prepFakeBin(t)
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".bat"
+	}
+	makeFailingPandocError(t, dir, ext)
+
+	body, ct := newExtractTextMultipart(t, []byte("some docx data"), "docx")
+	req := httptest.NewRequest(http.MethodPost, "/document/extract-text", body)
+	req.Header.Set("Content-Type", ct)
+	rec := httptest.NewRecorder()
+
+	handleDocumentExtractText(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500 for pandoc error, got %d: %s", rec.Code, rec.Body.String())
+	}
+	assertJSONErrorContains(t, rec, "text extraction failed")
+}
+
+func TestHandleDocumentExtractText_AllSupportedFormats(t *testing.T) {
+	prepFakeBin(t)
+
+	formats := []string{"pdf", "docx", "odt", "rtf", "html", "htm", "csv", "tsv", "xlsx", "md", "txt"}
+	for _, f := range formats {
+		t.Run(f, func(t *testing.T) {
+			var data []byte
+			if f == "xlsx" {
+				data = buildMinimalXLSX(t, [][]string{{"A"}, {"1"}})
+			} else {
+				data = []byte("test data for " + f)
+			}
+			body, ct := newExtractTextMultipart(t, data, f)
+			req := httptest.NewRequest(http.MethodPost, "/document/extract-text", body)
+			req.Header.Set("Content-Type", ct)
+			rec := httptest.NewRecorder()
+
+			handleDocumentExtractText(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Errorf("format %s: expected 200, got %d: %s", f, rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
