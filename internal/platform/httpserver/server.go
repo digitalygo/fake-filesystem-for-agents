@@ -30,9 +30,9 @@ func New(host, port string, handler http.Handler) *Server {
 		srv: &http.Server{
 			Addr:              addr,
 			Handler:           handler,
-			ReadTimeout:       15 * time.Second,
+			ReadTimeout:       15 * time.Minute,
 			ReadHeaderTimeout: 10 * time.Second,
-			WriteTimeout:      30 * time.Second,
+			WriteTimeout:      15 * time.Minute,
 			IdleTimeout:       60 * time.Second,
 		},
 	}

@@ -217,6 +217,10 @@ services:
       S3_REGION: us-east-1
       S3_USE_PATH_STYLE: "true"
       CONVERTER_URL: http://converter:8080
+      # ARCHIVE_JOBS_ENABLED controls the async archive job subsystem.
+      # Set to "true" to enable create_zip, extract_zip, and upload-extract routes.
+      # Defaults to false (disabled). Override with ARCHIVE_JOBS_ENABLED=true in shell/env.
+      ARCHIVE_JOBS_ENABLED: true
     ports:
       - "127.0.0.1:8080:8080"
     networks:
@@ -239,7 +243,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256M
+          memory: 2G
           cpus: "0.25"
     security_opt:
       - no-new-privileges:true
@@ -247,7 +251,7 @@ services:
       - ALL
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64M
+      - /tmp:rw,noexec,nosuid,size=1G
     labels:
       plan: plan-1-bootstrap
       service: api

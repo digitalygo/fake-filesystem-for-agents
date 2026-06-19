@@ -27,14 +27,15 @@ docker run --rm \
   --user "$(id -u):$(id -g)" \
   --volume "${REPO_ROOT}:/workspace" \
   --volume "${HOME}/.cache/go-build:/go-cache" \
-  --env GOCACHE=/go-cache \
+  --env GOCACHE=/tmp/fresh-gocache \
   --env GOMODCACHE=/go/pkg/mod \
   --workdir /workspace \
   "${GO_IMAGE}" \
   sh -c "
     # Filter to production packages only. -p=1 avoids OOM in resource-constrained Docker.
     pkgs=\$(go list ./... | grep -v '/tests/' | grep -v '/scripts/')
-    go test -p=1 -coverpkg=${MODULE_PATH}/... -coverprofile=/workspace/coverage/cover.out -count=1 \${pkgs}
+    go clean -cache -testcache
+    go test -a -p=1 -coverpkg=${MODULE_PATH}/... -coverprofile=/workspace/coverage/cover.out -count=1 \${pkgs}
   "
 
 # ── step 2: parse unit-test coverage total ──────────────────────────────────
@@ -66,8 +67,24 @@ if [ "${COVERAGE_ONLY:-}" != "1" ] && [ -x "${REPO_ROOT}/tests/feature/run.sh" ]
   if [ -f "${FEATURE_COVER}" ]; then
     echo ""
     echo "=== step 3b: merging feature coverage ==="
-    # Remove mode line from feature profile, append to main profile.
-    tail -n +2 "${FEATURE_COVER}" >> "${COVER_PROFILE}"
+    # Proper merge: for duplicate blocks, keep the block with the higher
+    # execution count so that zero-count feature blocks don't shadow
+    # positive-count unit-test blocks.
+    MERGED="${COVERAGE_DIR}/merged.out"
+    cat "${COVER_PROFILE}" "${FEATURE_COVER}" | awk '
+      /^mode:/ { if (!seen_mode) { print; seen_mode=1 } next }
+      {
+        key = $1 " " $2
+        count = $NF
+        if (!(key in best) || count+0 > best[key]+0) {
+          best[key] = $0
+        }
+      }
+      END {
+        for (k in best) print best[k]
+      }
+    ' > "${MERGED}"
+    mv "${MERGED}" "${COVER_PROFILE}"
     COVERAGE_TOTAL=$(docker run --rm \
       --volume "${REPO_ROOT}:/workspace" \
       --workdir /workspace \

@@ -178,7 +178,8 @@ echo ""
 echo "--- starting API + migrate (auto-depends) ---"
 # docker compose up -d api auto-runs migrate first because api depends_on
 # migrate with condition: service_completed_successfully.
-docker compose -f "${COMPOSE_FILE}" up -d --build api 2>&1 | sed 's/^/  /'
+# Enable archive jobs for feature test coverage.
+ARCHIVE_JOBS_ENABLED=true docker compose -f "${COMPOSE_FILE}" up -d --build api 2>&1 | sed 's/^/  /'
 API_UP_RC=$?
 if [ "${API_UP_RC}" -eq 0 ]; then
   pass "API + migrate started"

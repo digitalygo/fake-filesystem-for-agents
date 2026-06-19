@@ -19,6 +19,13 @@ type Pool struct {
 	*pgxpool.Pool
 }
 
+// Close ensures the embedded pool is non-nil before closing.
+func (p *Pool) Close() {
+	if p.Pool != nil {
+		p.Pool.Close()
+	}
+}
+
 func DefaultConfig(dsn string) *Config {
 	return &Config{
 		DSN:             dsn,

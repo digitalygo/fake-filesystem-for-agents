@@ -35,6 +35,7 @@ type apiResponse struct {
 	Response  string `json:"response"`
 	Truncated bool   `json:"truncated,omitempty"`
 	Status    string `json:"status,omitempty"`
+	JobID     string `json:"job_id,omitempty"`
 }
 
 func apiPost(t *testing.T, url string, body any) *apiResponse {
@@ -1004,7 +1005,6 @@ func TestHTTPCommands_ConvertUnsupportedFormat(t *testing.T) {
 		t.Errorf("convert_file md→exe: expected unsupported, got %q", r.Response)
 	}
 }
-
 
 func TestHTTPCommands_GrepFileDirect(t *testing.T) {
 	ts := time.Now().UnixNano()
