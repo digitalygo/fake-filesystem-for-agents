@@ -2,16 +2,14 @@
 
 GO_IMAGE := golang:1.26.4-alpine3.22@sha256:727cfc3c40be55cd1bc9a4a059406b28a059857e3be752aa9d09531e12c20c56
 REPO_ROOT := $(shell pwd)
-GO_CACHE_HOST := $(HOME)/.cache/go-build
 GO_UID := $(shell id -u)
 GO_GID := $(shell id -g)
 
 DOCKER_GO_RUN = docker run --rm \
 		--user "$(GO_UID):$(GO_GID)" \
 		--volume "${REPO_ROOT}:/workspace" \
-		--volume "$(GO_CACHE_HOST):/go-cache" \
-		--env GOCACHE=/go-cache \
-		--env GOMODCACHE=/go/pkg/mod \
+		--env GOCACHE=/tmp/gocache \
+		--env GOMODCACHE=/tmp/gomodcache \
 		--workdir /workspace \
 		$(GO_IMAGE)
 

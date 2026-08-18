@@ -26,9 +26,8 @@ echo "=== step 1: unit tests (Docker) ==="
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   --volume "${REPO_ROOT}:/workspace" \
-  --volume "${HOME}/.cache/go-build:/go-cache" \
   --env GOCACHE=/tmp/fresh-gocache \
-  --env GOMODCACHE=/go/pkg/mod \
+  --env GOMODCACHE=/tmp/gomodcache \
   --workdir /workspace \
   "${GO_IMAGE}" \
   sh -c "

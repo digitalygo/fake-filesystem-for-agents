@@ -234,11 +234,9 @@ docker run --rm \
   --add-host "blob-storage:${BLOB_IP}" \
   --add-host "api:${API_IP}" \
   --volume "${REPO_ROOT}:/workspace" \
-  --volume "${HOME}/go/pkg/mod:/go/pkg/mod" \
-  --volume "${HOME}/.cache/go-build:/go-cache" \
   --workdir /workspace \
-  --env GOCACHE=/go-cache \
-  --env GOMODCACHE=/go/pkg/mod \
+  --env GOCACHE=/tmp/gocache \
+  --env GOMODCACHE=/tmp/gomodcache \
   --env GOPATH=/go \
   --env GOFLAGS=-mod=readonly \
   --env POSTGRES_DSN="postgres://vfs:vfs-dev-password@postgres:5432/vfs?sslmode=disable" \
