@@ -1,0 +1,312 @@
+name: Build and publish a Docker image to ghcr.io
+
+on:
+  release:
+    types: [published]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  release_gate:
+    name: Validate release tag and source branch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      verified_sha: ${{ steps.validate.outputs.verified_sha }}
+    steps:
+      - name: Checkout branches and tags
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release eligibility
+        id: validate
+        env:
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [[ "$RELEASE_PRERELEASE" == "false" ]]; then
+            release_branch="main"
+            tag_pattern='^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          elif [[ "$RELEASE_TAG" =~ -alpha\.[0-9]+$ ]]; then
+            release_branch="alpha"
+            tag_pattern='^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-alpha\.(0|[1-9][0-9]*)$'
+          elif [[ "$RELEASE_TAG" =~ -beta\.[0-9]+$ ]]; then
+            release_branch="beta"
+            tag_pattern='^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-beta\.(0|[1-9][0-9]*)$'
+          elif [[ "$RELEASE_TAG" =~ -dev\.[0-9]+$ ]]; then
+            release_branch="dev"
+            tag_pattern='^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev\.(0|[1-9][0-9]*)$'
+          else
+            echo "Refusing unsupported prerelease tag: $RELEASE_TAG"
+            exit 1
+          fi
+
+          if [[ ! "$RELEASE_TAG" =~ $tag_pattern ]]; then
+            echo "Release tag does not match the allowed format for $release_branch: $RELEASE_TAG"
+            exit 1
+          fi
+
+          tag_commit=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
+          event_commit=$(git rev-parse --verify "${RELEASE_SHA}^{commit}")
+          branch_commit=$(git rev-parse --verify "refs/remotes/origin/${release_branch}")
+
+          if [[ "$tag_commit" != "$event_commit" ]]; then
+            echo "Release tag $RELEASE_TAG no longer resolves to the release event commit"
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor "$event_commit" "$branch_commit"; then
+            echo "Release tag $RELEASE_TAG is not reachable from origin/$release_branch"
+            exit 1
+          fi
+
+          echo "verified_sha=$event_commit" >> "$GITHUB_OUTPUT"
+
+  extract_metadata:
+    needs: release_gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    outputs:
+      tags: ${{ steps.meta.outputs.tags }}
+      labels: ${{ steps.meta.outputs.labels }}
+      attestation_supported: ${{ steps.attestation_check.outputs.supported }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ needs.release_gate.outputs.verified_sha }}
+
+      - name: Check if attestations are supported
+        id: attestation_check
+        run: |
+          if [[ "${{ github.event.repository.visibility }}" == "public" ]] || [[ "${{ github.repository_owner }}" == "enterprise-cloud-org" ]]; then
+            echo "supported=true" >> $GITHUB_OUTPUT
+          else
+            echo "supported=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=alpha,enable=${{ github.event.release.prerelease == true && contains(github.event.release.tag_name, '-alpha.') }}
+            type=raw,value=beta,enable=${{ github.event.release.prerelease == true && contains(github.event.release.tag_name, '-beta.') }}
+            type=raw,value=dev,enable=${{ github.event.release.prerelease == true && contains(github.event.release.tag_name, '-dev.') }}
+            type=raw,value=latest,enable=${{ github.event.release.prerelease == false }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+          labels: |
+            org.opencontainers.image.title=${{ github.repository }}
+            org.opencontainers.image.description=${{ github.event.repository.description || 'No repository description provided' }}
+            org.opencontainers.image.vendor=${{ github.repository_owner }}
+
+  docker_publish:
+    needs: [release_gate, extract_metadata]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ needs.release_gate.outputs.verified_sha }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Check registry cache availability
+        id: cache_check
+        run: |
+          CACHE_REF="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }}"
+          if docker buildx imagetools inspect "$CACHE_REF" > /dev/null 2>&1; then
+            echo "registry_cache_from=type=registry,ref=$CACHE_REF" >> "$GITHUB_OUTPUT"
+            echo "Registry cache available - will be used"
+          else
+            echo "registry_cache_from=" >> "$GITHUB_OUTPUT"
+            echo "Registry cache unavailable - will be skipped"
+          fi
+
+      - name: Build and push Docker image
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: .
+          file: ./Dockerfile
+          target: api
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          labels: ${{ needs.extract_metadata.outputs.labels }}
+          cache-from: |
+            type=gha
+            ${{ steps.cache_check.outputs.registry_cache_from }}
+          cache-to: |
+            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }},mode=max,ignore-error=true
+            type=gha,mode=max
+          provenance: ${{ needs.extract_metadata.outputs.attestation_supported }}
+          sbom: ${{ needs.extract_metadata.outputs.attestation_supported }}
+
+      - name: Save digest to file
+        run: |
+          echo "${{ steps.build.outputs.digest }}" > digest-${{ matrix.arch }}.txt
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: image-digests-${{ matrix.arch }}
+          path: digest-${{ matrix.arch }}.txt
+          if-no-files-found: error
+
+      - name: Generate build attestation
+        if: ${{ needs.extract_metadata.outputs.attestation_supported == 'true' }}
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  docker_manifest:
+    needs: [release_gate, extract_metadata, docker_publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ needs.release_gate.outputs.verified_sha }}
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Download digest artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: image-digests-*
+          path: image-digests
+          merge-multiple: true
+
+      - name: Create multi-arch manifest
+        run: |
+          DIGEST_ARGS=""
+          for digest_file in image-digests/digest-*.txt; do
+            if [[ -f "$digest_file" ]]; then
+              digest=$(cat "$digest_file")
+              DIGEST_ARGS="$DIGEST_ARGS ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${digest}"
+            fi
+          done
+
+          while IFS= read -r tag; do
+            if [[ -n "$tag" ]]; then
+              echo "Creating manifest for tag: $tag"
+              docker buildx imagetools create -t "$tag" $DIGEST_ARGS
+            fi
+          done <<< "${{ needs.extract_metadata.outputs.tags }}"
+
+  notify:
+    needs: [release_gate, docker_manifest]
+    if: ${{ always() && needs.release_gate.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Send kChat notification
+        continue-on-error: true
+        env:
+          KCHAT_WEBHOOK_URL: ${{ secrets.KCHAT_WEBHOOK_URL }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+          SHA: ${{ github.sha }}
+          MANIFEST_RESULT: ${{ needs.docker_manifest.result }}
+        run: |
+          if [[ -z "$KCHAT_WEBHOOK_URL" ]]; then
+            echo "kChat notification skipped: KCHAT_WEBHOOK_URL secret not set"
+            exit 0
+          fi
+
+          if [[ "$MANIFEST_RESULT" == "success" ]]; then
+            EMOJI="✅"
+            MESSAGE="Docker image build completed successfully"
+          else
+            EMOJI="❌"
+            MESSAGE="Docker image build failed"
+          fi
+
+          PAYLOAD=$(jq -n \
+            --arg emoji "$EMOJI" \
+            --arg message "$MESSAGE" \
+            --arg repo "$REPO" \
+            --arg tag "$TAG" \
+            --arg sha "$SHA" \
+            --arg status "$MANIFEST_RESULT" \
+            '{ text: "\($emoji) \($message)\n\nRepository: \($repo)\nTag: \($tag)\nCommit: \($sha)\nStatus: \($status)" }')
+
+          curl --fail --silent --show-error --connect-timeout 10 --max-time 30 -X POST \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" \
+            "$KCHAT_WEBHOOK_URL"
+
+      - name: Dispatch renovate-run to swarm
+        if: needs.docker_manifest.result == 'success'
+        continue-on-error: true
+        env:
+          SWARM_DISPATCH_TOKEN: ${{ secrets.SWARM_REPOSITORY_DISPATCH_TOKEN }}
+          SOURCE_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          if [[ -z "$SWARM_DISPATCH_TOKEN" ]]; then
+            echo "Dispatch skipped: SWARM_REPOSITORY_DISPATCH_TOKEN secret not set"
+            exit 0
+          fi
+
+          PAYLOAD=$(jq -n \
+            --arg source_repo "$SOURCE_REPO" \
+            --arg release_tag "$RELEASE_TAG" \
+            --arg commit_sha "$COMMIT_SHA" \
+            --arg run_id "$RUN_ID" \
+            '{ event_type: "renovate-run", client_payload: { source_repository: $source_repo, release_tag: $release_tag, commit_sha: $commit_sha, run_id: $run_id } }')
+
+          curl --fail --silent --show-error --connect-timeout 10 --max-time 30 -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${SWARM_DISPATCH_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" \
+            "https://api.github.com/repos/digitalygo/swarm/dispatches"
