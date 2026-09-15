@@ -26,6 +26,7 @@ IMMUTABLE_PIN_RE = re.compile(
     r"^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:alpha)\.[1-9][0-9]*)?-[0-9a-f]{12}\Z"
 )
 EXPECTED_COMPONENTS = ("api", "migrate", "converter")
+ALLOWED_CHANNELS = ("stable", "alpha")
 SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 SHORT_SHA_RE = re.compile(r"^[0-9a-f]{12}\Z")
 RELEASE_TAG_RE = re.compile(
@@ -77,6 +78,10 @@ class BuildEvidence:
     digest: str
     release: str
     sha: str
+
+
+def _canonical_release_tag_error(value: object) -> str:
+    return f"release tag {value!r} is not a canonical release tag (vX.Y.Z or vX.Y.Z-alpha.N)"
 
 
 def normalize_digest(value: str) -> str:
@@ -169,11 +174,11 @@ def validate_coordinates(*, release_tag: str, channel: str, sha: str, short_sha:
         raise DockerPublishError(
             f"short sha {short_sha!r} does not match first twelve characters of sha {sha[:12]!r}"
         )
-    if channel not in ("stable", "alpha"):
+    if channel not in ALLOWED_CHANNELS:
         raise DockerPublishError(f"channel {channel!r} is not stable or alpha")
     match = RELEASE_TAG_RE.match(release_tag or "")
     if match is None:
-        raise DockerPublishError(f"release tag {release_tag!r} is not a canonical release tag")
+        raise DockerPublishError(_canonical_release_tag_error(release_tag))
     prerelease_channel = match.group(4)
     if channel == "stable":
         if prerelease_channel is not None:
@@ -195,11 +200,11 @@ def promotion_tags(
         raise DockerPublishError(f"image {image!r} is not a registry repository")
     if not SHORT_SHA_RE.match(short_sha or ""):
         raise DockerPublishError("short sha must be twelve lowercase hex characters")
-    if channel not in ("stable", "alpha"):
+    if channel not in ALLOWED_CHANNELS:
         raise DockerPublishError(f"channel {channel!r} is not stable or alpha")
     match = RELEASE_TAG_RE.match(release_tag or "")
     if match is None:
-        raise DockerPublishError(f"release tag {release_tag!r} is not a canonical release")
+        raise DockerPublishError(_canonical_release_tag_error(release_tag))
     prerelease_channel = match.group(4)
     if channel == "stable":
         if prerelease_channel is not None:
@@ -246,7 +251,7 @@ def write_evidence(
         raise DockerPublishError(f"component {component!r} is not in {EXPECTED_COMPONENTS}")
     check = parse_digest(digest, image)
     if not RELEASE_TAG_RE.match(release or ""):
-        raise DockerPublishError(f"release {release!r} is not a canonical release tag")
+        raise DockerPublishError(_canonical_release_tag_error(release))
     if not SHA_RE.match(sha or ""):
         raise DockerPublishError(f"sha {sha!r} is not a forty character lowercase hex string")
     evidence = BuildEvidence(
@@ -293,7 +298,7 @@ def load_evidence(path: str) -> BuildEvidence:
         raise DockerPublishError(f"component {component!r} in {path!r} is unexpected")
     check = parse_digest(str(digest), str(image))
     if not RELEASE_TAG_RE.match(str(release)):
-        raise DockerPublishError(f"release {release!r} in {path!r} is not canonical")
+        raise DockerPublishError(f"{_canonical_release_tag_error(release)} in {path!r}")
     if not SHA_RE.match(str(sha)):
         raise DockerPublishError(f"sha {sha!r} in {path!r} is not forty lowercase hex characters")
     return BuildEvidence(
@@ -320,7 +325,7 @@ def validate_evidence_set(
     if IMAGE_RE.match(base) is None:
         raise DockerPublishError(f"expected image base {expected_image_base!r} is not a valid registry repository")
     if not RELEASE_TAG_RE.match(expected_release or ""):
-        raise DockerPublishError(f"expected release {expected_release!r} is not canonical")
+        raise DockerPublishError(_canonical_release_tag_error(expected_release))
     if not SHA_RE.match(expected_sha or ""):
         raise DockerPublishError(f"expected sha {expected_sha!r} is not forty lowercase hex characters")
 
@@ -572,7 +577,7 @@ def build_parser() -> argparse.ArgumentParser:
     promote.add_argument("--evidence", nargs="+", action="append", required=True)
     promote.add_argument("--expected-image-base", required=True)
     promote.add_argument("--release-tag", required=True)
-    promote.add_argument("--channel", required=True, choices=["stable", "alpha"])
+    promote.add_argument("--channel", required=True, choices=list(ALLOWED_CHANNELS))
     promote.add_argument("--short-sha", required=True)
     promote.add_argument("--sha", required=True)
     promote.add_argument("--alias-eligible", action=argparse.BooleanOptionalAction, default=False)

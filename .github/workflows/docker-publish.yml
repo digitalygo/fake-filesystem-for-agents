@@ -52,7 +52,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Check out release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ github.event.release.tag_name }}
           fetch-depth: 0
@@ -122,28 +122,28 @@ jobs:
       COMMIT_SHA: ${{ needs.validate.outputs.sha }}
     steps:
       - name: Check out exact release commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.sha }}
           fetch-depth: 1
           persist-credentials: false
 
       - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e  # v4
 
-      - name: Install crane
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version-file: go.mod
 
-      - name: Install crane binary
+      - name: Install crane
         run: |
           crane_sha="8a72a424fdecb4caa14f2d525e5d2503331442b5"
           go install "github.com/google/go-containerregistry/cmd/crane@${crane_sha}"
@@ -151,7 +151,7 @@ jobs:
 
       - name: Build and push image by digest
         id: build
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7.3.0
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
@@ -168,6 +168,7 @@ jobs:
         env:
           IMAGE: ${{ env.IMAGE }}
           DIGEST: ${{ steps.build.outputs.digest }}
+          PYTHONDONTWRITEBYTECODE: '1'
         run: |
           verified="$(python3 .github/scripts/docker-publish.py verify-digest --image "${IMAGE}" --digest "${DIGEST}")"
           echo "reference=${verified}" >> "$GITHUB_OUTPUT"
@@ -179,7 +180,7 @@ jobs:
           TRIVY_USERNAME: ${{ github.actor }}
           TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
           TRIVY_IMAGE_SRC: remote
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1  # v0.35.0
         with:
           version: v0.69.3
           scan-type: image
@@ -198,7 +199,7 @@ jobs:
           TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
           TRIVY_IMAGE_SRC: remote
           TRIVY_IMAGE_CONFIG_SCANNERS: secret
-        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1  # v0.35.0
         with:
           version: v0.69.3
           scan-type: image
@@ -210,6 +211,8 @@ jobs:
 
       - name: Write evidence artifact
         id: evidence
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
         run: |
           python3 .github/scripts/docker-publish.py write-evidence \
             --component "${COMPONENT}" \
@@ -221,7 +224,7 @@ jobs:
 
       - name: Upload evidence artifact
         id: evidence_upload
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: evidence-${{ matrix.component }}
           path: evidence-${{ matrix.component }}.json
@@ -246,7 +249,7 @@ jobs:
 
       - name: Upload status artifact
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: status-${{ matrix.component }}
           path: status-${{ matrix.component }}.json
@@ -285,43 +288,43 @@ jobs:
       IMAGE_BASE: ${{ needs.validate.outputs.image_base }}
     steps:
       - name: Check out exact release commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.sha }}
           fetch-depth: 1
           persist-credentials: false
 
       - name: Download api evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
           name: evidence-api
           path: evidence
 
       - name: Download migrate evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
           name: evidence-migrate
           path: evidence
 
       - name: Download converter evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
           name: evidence-converter
           path: evidence
 
       - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install crane
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version-file: go.mod
 
-      - name: Install crane binary
+      - name: Install crane
         run: |
           crane_sha="8a72a424fdecb4caa14f2d525e5d2503331442b5"
           go install "github.com/google/go-containerregistry/cmd/crane@${crane_sha}"
@@ -356,6 +359,7 @@ jobs:
       - name: Promote scanned images
         id: promote
         env:
+          PYTHONDONTWRITEBYTECODE: '1'
           IMAGE_BASE: ${{ env.IMAGE_BASE }}
           RELEASE_TAG: ${{ env.RELEASE_TAG }}
           CHANNEL: ${{ env.CHANNEL }}
@@ -451,21 +455,21 @@ jobs:
       contents: read
     steps:
       - name: Download api status
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         continue-on-error: true
         with:
           name: status-api
           path: status
 
       - name: Download migrate status
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         continue-on-error: true
         with:
           name: status-migrate
           path: status
 
       - name: Download converter status
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         continue-on-error: true
         with:
           name: status-converter

@@ -23,9 +23,16 @@ jobs:
         run: make lint
 
       - name: compile Python gate sources
-        run: python3 -m py_compile .github/scripts/docker-publish.py .github/scripts/tests/*.py
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python3 -m py_compile .github/scripts/docker-publish.py .github/scripts/tests/*.py
+          find .github -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+          find .github -name '*.pyc' -delete 2>/dev/null || true
 
       - name: Python gate tests
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
         run: python3 -m unittest discover -s .github/scripts/tests -v
 
       - name: compose config

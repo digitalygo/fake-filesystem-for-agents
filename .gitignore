@@ -55,5 +55,9 @@ logs/
 # Build cache
 .cache/
 
+# Python bytecode cache (gate helper stdlib-only; never commit bytecode)
+__pycache__/
+*.pyc
+
 # Traces status records (workspace-state snapshots)
 substrate/traces/status/
