@@ -3,6 +3,7 @@ package blob_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -302,19 +303,21 @@ func TestPingInternalError(t *testing.T) {
 	}
 }
 
+// TestPingNotFoundError proves a missing bucket is still detected after the
+// removal of HeadBucket: the probe write itself answers 404 (NoSuchBucket).
 func TestPingNotFoundError(t *testing.T) {
 	t.Parallel()
 
-	store, cleanup := newMockS3Store(t, newMockS3Server())
+	store, cleanup := newErrorStore(t, http.StatusNotFound)
 	defer cleanup()
 
 	ctx := context.Background()
 	err := store.Ping(ctx)
 	if err == nil {
-		t.Fatal("Ping on empty unseeded mock server should fail")
+		t.Fatal("Ping against a missing bucket should fail")
 	}
-	if !strings.Contains(err.Error(), "not found") {
-		t.Logf("Ping error (not all impls include 'not found'): %v", err)
+	if !errors.Is(err, blob.ErrNotFound) {
+		t.Errorf("Ping should map the 404 probe write to ErrNotFound, got %v", err)
 	}
 }
 

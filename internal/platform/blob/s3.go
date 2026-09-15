@@ -307,22 +307,14 @@ func (s *s3Store) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
-// Ping verifies bucket reachability and prefix-level write and delete
-// permissions. It writes a unique zero-byte probe object under the configured
-// prefix and always attempts cleanup after a successful write, so no probe
-// object persists by design. Errors stay sanitized: no bucket, prefix, key,
-// or credential details are ever included.
+// Ping verifies prefix-level write and delete permissions using object-level
+// operations only, so credentials scoped to objects under the configured
+// prefix need no bucket-level permissions. It writes a unique zero-byte probe
+// object under the configured prefix and always attempts cleanup after a
+// successful write, so no probe object persists by design. A missing bucket is
+// still detected through the write's 404 response. Errors stay sanitized: no
+// bucket, prefix, key, or credential details are ever included.
 func (s *s3Store) Ping(ctx context.Context) error {
-	_, err := s.client.HeadBucket(ctx, &s3.HeadBucketInput{
-		Bucket: aws.String(s.bucket),
-	})
-	if err != nil {
-		if isS3NotFound(err) {
-			return fmt.Errorf("%w: bucket not found", ErrNotFound)
-		}
-		return s3Err("ping")
-	}
-
 	probeID, err := randomHex(16)
 	if err != nil {
 		return s3Err("ping")
@@ -344,7 +336,7 @@ func (s *s3Store) Ping(ctx context.Context) error {
 		return s3Err("ping")
 	}
 
-	// Write succeeded — always attempt cleanup so no probe object persists.
+	// Write succeeded; always attempt cleanup so no probe object persists.
 	if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(probeKey),

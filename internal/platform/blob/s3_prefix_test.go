@@ -54,10 +54,6 @@ func (m *recordingS3Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Unlock()
 
-	if r.Method == http.MethodHead && len(parts) == 1 {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
 	if len(parts) < 2 {
 		http.Error(w, "key required", http.StatusBadRequest)
 		return
@@ -159,9 +155,16 @@ func newRecordingStore(t *testing.T, srv *recordingS3Server) blob.Store {
 	t.Helper()
 	httpSrv := httptest.NewServer(http.HandlerFunc(srv.serve))
 	t.Cleanup(httpSrv.Close)
+	return newRecordingStoreWithEndpoint(t, httpSrv.URL)
+}
+
+// newRecordingStoreWithEndpoint builds a store against an existing endpoint,
+// for tests that need a bespoke request handler (e.g. permission matrices).
+func newRecordingStoreWithEndpoint(t *testing.T, endpoint string) blob.Store {
+	t.Helper()
 
 	store, err := blob.NewS3Store(context.Background(), blob.S3Config{
-		Endpoint:     httpSrv.URL,
+		Endpoint:     endpoint,
 		AccessKeyID:  "test-key",
 		SecretKey:    "test-secret",
 		Bucket:       "test-bucket",
@@ -317,6 +320,75 @@ func TestPingProbeWritesZeroBytesAndAlwaysCleansUp(t *testing.T) {
 
 	if left := srv.remaining(); len(left) != 0 {
 		t.Errorf("no probe object may persist after Ping, leftover: %v", left)
+	}
+}
+
+// TestPingSucceedsWhenHeadDenied proves Ping needs no bucket-level
+// permissions: the server rejects every bucket-level request with 403 and only
+// permits object writes and deletes under the configured prefix, yet Ping
+// succeeds and cleans up its probe object.
+func TestPingSucceedsWhenHeadDenied(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	headDenied, putCount, deleteCount := 0, 0, 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.Path, "/")
+		parts := strings.SplitN(path, "/", 2)
+
+		// Deny every bucket-level request, exactly as prefix-scoped
+		// credentials without s3:ListBucket/s3:GetBucketLocation would.
+		if len(parts) < 2 {
+			mu.Lock()
+			headDenied++
+			mu.Unlock()
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		key := parts[1]
+
+		// Object operations outside the prefix are forbidden too.
+		allowed := strings.HasPrefix(key, testS3Prefix+"/")
+
+		switch r.Method {
+		case http.MethodPut:
+			if !allowed {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			mu.Lock()
+			putCount++
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case http.MethodDelete:
+			if !allowed {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			mu.Lock()
+			deleteCount++
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	store := newRecordingStoreWithEndpoint(t, srv.URL)
+
+	if err := store.Ping(context.Background()); err != nil {
+		t.Fatalf("Ping must succeed with only prefixed Put/Delete allowed, got %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if headDenied != 0 {
+		t.Errorf("Ping must not issue bucket-level requests, got %d", headDenied)
+	}
+	if putCount != 1 || deleteCount != 1 {
+		t.Errorf("Ping must issue exactly one prefixed Put and Delete, got %d puts / %d deletes", putCount, deleteCount)
 	}
 }
 

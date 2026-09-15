@@ -37,18 +37,6 @@ func (m *mockS3Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	bucket := parts[0]
 
-	if r.Method == http.MethodHead && len(parts) == 1 {
-		m.mu.RLock()
-		_, ok := m.objects[bucket]
-		m.mu.RUnlock()
-		if ok {
-			w.WriteHeader(http.StatusOK)
-		} else {
-			w.WriteHeader(http.StatusNotFound)
-		}
-		return
-	}
-
 	if len(parts) < 2 {
 		http.Error(w, "key required", http.StatusBadRequest)
 		return
@@ -350,15 +338,13 @@ func TestPutGetDelete(t *testing.T) {
 func TestPingSuccess(t *testing.T) {
 	t.Parallel()
 
+	// The mock grants no bucket-level HEAD (any HEAD fails with 400), so a
+	// passing Ping proves it relies on object-level Put/Delete only.
 	mock := newMockS3Server()
 	store, cleanup := newMockS3Store(t, mock)
 	defer cleanup()
 
 	ctx := context.Background()
-	if _, err := store.TempUpload(ctx, bytes.NewReader([]byte("ping test")), 9); err != nil {
-		t.Fatalf("TempUpload to seed bucket: %v", err)
-	}
-
 	if err := store.Ping(ctx); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}
