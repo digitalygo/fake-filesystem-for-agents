@@ -35,6 +35,7 @@ func newErrorStore(t *testing.T, statusCode int) (blob.Store, func()) {
 		Bucket:       "test-bucket",
 		Region:       "us-east-1",
 		UsePathStyle: true,
+		Prefix:       testS3Prefix,
 	})
 	if err != nil {
 		srv.Close()
@@ -53,8 +54,18 @@ func TestS3ConfigValidation(t *testing.T) {
 		name string
 		cfg  blob.S3Config
 	}{
-		{"empty endpoint", blob.S3Config{Endpoint: "", Bucket: "b"}},
-		{"empty bucket", blob.S3Config{Endpoint: "http://localhost:8333", Bucket: ""}},
+		{"empty endpoint", blob.S3Config{Endpoint: "", Bucket: "b", Prefix: testS3Prefix}},
+		{"empty bucket", blob.S3Config{Endpoint: "http://localhost:8333", Bucket: "", Prefix: testS3Prefix}},
+		{"empty prefix", blob.S3Config{Endpoint: "http://localhost:8333", Bucket: "b", Prefix: ""}},
+		{"prefix with leading slash", blob.S3Config{Endpoint: "http://localhost:8333", Bucket: "b", Prefix: "/vfs/local"}},
+		{"prefix with trailing slash", blob.S3Config{Endpoint: "http://localhost:8333", Bucket: "b", Prefix: "vfs/local/"}},
+		{"prefix with repeated slash", blob.S3Config{Endpoint: "http://localhost:8333", Bucket: "b", Prefix: "vfs//local"}},
+		{"prefix with uppercase", blob.S3Config{Endpoint: "http://localhost:8333", Bucket: "b", Prefix: "VFS/local"}},
+		{"prefix with dots", blob.S3Config{Endpoint: "http://localhost:8333", Bucket: "b", Prefix: "vfs/../escape"}},
+		{"prefix with whitespace", blob.S3Config{Endpoint: "http://localhost:8333", Bucket: "b", Prefix: "vfs local"}},
+		{"prefix with percent encoding", blob.S3Config{Endpoint: "http://localhost:8333", Bucket: "b", Prefix: "vfs%2Flocal"}},
+		{"prefix with hyphen start segment", blob.S3Config{Endpoint: "http://localhost:8333", Bucket: "b", Prefix: "vfs/-local"}},
+		{"prefix too long", blob.S3Config{Endpoint: "http://localhost:8333", Bucket: "b", Prefix: strings.Repeat("a", 129)}},
 	}
 
 	for _, tt := range tests {
@@ -66,6 +77,28 @@ func TestS3ConfigValidation(t *testing.T) {
 				t.Fatal("NewS3Store should reject invalid config")
 			}
 		})
+	}
+}
+
+func TestS3ConfigAcceptsCanonicalPrefix(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(&errorServer{statusCode: http.StatusOK})
+	defer srv.Close()
+
+	for _, prefix := range []string{"vfs/alpha", "vfs/local", "a", "a-b/c-d"} {
+		_, err := blob.NewS3Store(context.Background(), blob.S3Config{
+			Endpoint:     srv.URL,
+			AccessKeyID:  "k",
+			SecretKey:    "s",
+			Bucket:       "b",
+			Region:       "us-east-1",
+			UsePathStyle: true,
+			Prefix:       prefix,
+		})
+		if err != nil {
+			t.Errorf("NewS3Store with canonical prefix %q should succeed, got %v", prefix, err)
+		}
 	}
 }
 
@@ -250,7 +283,7 @@ func TestDeleteError(t *testing.T) {
 	defer cleanup()
 
 	ctx := context.Background()
-	err := store.Delete(ctx, "some-key")
+	err := store.Delete(ctx, validHexKey())
 	if err == nil {
 		t.Fatal("Delete should fail on server error")
 	}

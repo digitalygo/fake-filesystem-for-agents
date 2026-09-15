@@ -78,6 +78,25 @@ make fmt         # go fmt in Docker
 
 See `compose.override.yaml.example` if you need to expose postgres or blob-storage ports on the host.
 
+### Configuration
+
+Required environment variables (injected by `compose.yaml` in local setups):
+
+| Variable | Purpose |
+| -------- | ------- |
+| `HTTP_PORT` | API listen port |
+| `POSTGRES_DSN` | PostgreSQL connection string |
+| `S3_ENDPOINT` | S3-compatible blob storage endpoint URL |
+| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Blob storage credentials |
+| `S3_BUCKET` | Blob storage bucket name |
+| `S3_KEY_PREFIX` | Mandatory physical key namespace for all blob objects (local value: `vfs/local`) |
+| `S3_REGION` | S3 region |
+| `S3_USE_PATH_STYLE` | Use path-style S3 addressing (`true` or `false`) |
+| `CONVERTER_URL` | Optional converter sidecar URL |
+| `ARCHIVE_JOBS_ENABLED` | Enable archive job routes (`true` or `false`) |
+
+`S3_KEY_PREFIX` scopes every blob object under one physical namespace. The API, the database, and all callers work exclusively with logical keys (`tmp/<sha256>/<random>` temp tokens and bare 64-character hex committed keys); the prefix is applied only inside the storage adapter immediately before each S3 operation. The value is validated at startup and must be 1 to 128 characters of slash-separated segments, where each segment starts with a lowercase alphanumeric and contains only lowercase alphanumerics or hyphens (for example `vfs/alpha` or the local `vfs/local`). Leading, trailing, or repeated slashes, dots, uppercase letters, whitespace, and percent encoding are rejected without normalization. Startup fails when the variable is absent or invalid, and readiness additionally verifies write and delete permission under the prefix with a transient zero-byte probe object that is always cleaned up.
+
 ## Converter sidecar (internal)
 
 The converter is a separate internal service on `http://converter:8080` (Docker network only) that handles document and media conversions plus text extraction. It is **not** part of the public API and is only reachable inside the Compose network.

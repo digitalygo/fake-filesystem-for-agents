@@ -5,6 +5,8 @@
 // S3_ENDPOINT, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_BUCKET,
 // S3_REGION, S3_USE_PATH_STYLE.
 // Plan 3: adds CONVERTER_URL for the file-conversion sidecar.
+// S3_KEY_PREFIX is a mandatory physical blob key namespace validated against
+// the canonical s3prefix grammar; startup fails when absent or invalid.
 package config
 
 import (
@@ -12,6 +14,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/s3prefix"
 )
 
 // Config holds the application configuration. All fields are zero-valued
@@ -23,6 +27,7 @@ type Config struct {
 	S3AccessKeyID      string
 	S3SecretKey        string
 	S3Bucket           string
+	S3KeyPrefix        string
 	S3Region           string
 	S3UsePathStyle     bool
 	ConverterEndpoint  string
@@ -45,6 +50,7 @@ func (c *Config) FromEnv() *Config {
 	c.S3AccessKeyID = os.Getenv("S3_ACCESS_KEY_ID")
 	c.S3SecretKey = os.Getenv("S3_SECRET_ACCESS_KEY")
 	c.S3Bucket = os.Getenv("S3_BUCKET")
+	c.S3KeyPrefix = os.Getenv("S3_KEY_PREFIX")
 	c.S3Region = os.Getenv("S3_REGION")
 	if v := strings.ToLower(os.Getenv("S3_USE_PATH_STYLE")); v == "true" || v == "1" {
 		c.S3UsePathStyle = true
@@ -73,7 +79,14 @@ func (c *Config) Validate() error {
 	empty("S3_ACCESS_KEY_ID", c.S3AccessKeyID)
 	empty("S3_SECRET_ACCESS_KEY", c.S3SecretKey)
 	empty("S3_BUCKET", c.S3Bucket)
+	empty("S3_KEY_PREFIX", c.S3KeyPrefix)
 	empty("S3_REGION", c.S3Region)
+
+	if c.S3KeyPrefix != "" {
+		if err := s3prefix.Validate(c.S3KeyPrefix); err != nil {
+			errs = append(errs, fmt.Errorf("invalid config: S3_KEY_PREFIX: %w", err))
+		}
+	}
 
 	return errors.Join(errs...)
 }

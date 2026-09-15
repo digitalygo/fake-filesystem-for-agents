@@ -214,6 +214,9 @@ services:
       S3_ACCESS_KEY_ID: fake-api-key
       S3_SECRET_ACCESS_KEY: fake-api-secret
       S3_BUCKET: vfs-blobs
+      # Mandatory physical key namespace for all blob objects. Callers only
+      # ever see logical keys; the API applies this prefix to every S3 key.
+      S3_KEY_PREFIX: vfs/local
       S3_REGION: us-east-1
       S3_USE_PATH_STYLE: "true"
       CONVERTER_URL: http://converter:8080

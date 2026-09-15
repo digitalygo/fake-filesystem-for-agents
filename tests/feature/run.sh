@@ -244,6 +244,7 @@ docker run --rm \
   --env S3_ACCESS_KEY_ID="fake-api-key" \
   --env S3_SECRET_ACCESS_KEY="fake-api-secret" \
   --env S3_BUCKET="vfs-blobs" \
+  --env S3_KEY_PREFIX="vfs/local" \
   --env S3_REGION="us-east-1" \
   --env S3_USE_PATH_STYLE="true" \
   --env API_HOST="api" \

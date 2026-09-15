@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -17,15 +18,21 @@ import (
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/s3prefix"
 )
 
-const tempPrefix = "tmp/"
-
-const hexHashLen = 64
+const (
+	tempPrefix  = "tmp/"
+	probePrefix = "ping/"
+	hexHashLen  = 64
+)
 
 type s3Store struct {
 	client *s3.Client
 	bucket string
+	// prefix is the mandatory physical key namespace. Logical keys are
+	// relative to it; every S3 key operation applies "<prefix>/".
+	prefix string
 }
 
 type S3Config struct {
@@ -35,6 +42,10 @@ type S3Config struct {
 	Bucket       string
 	Region       string
 	UsePathStyle bool
+	// Prefix is the mandatory physical key namespace (canonical s3prefix
+	// grammar). Store operations keep caller keys logical and apply the
+	// prefix only immediately before each S3 key operation.
+	Prefix string
 }
 
 func NewS3Store(_ context.Context, cfg S3Config) (*s3Store, error) {
@@ -43,6 +54,9 @@ func NewS3Store(_ context.Context, cfg S3Config) (*s3Store, error) {
 	}
 	if cfg.Bucket == "" {
 		return nil, fmt.Errorf("blob: s3 bucket must not be empty")
+	}
+	if err := s3prefix.Validate(cfg.Prefix); err != nil {
+		return nil, fmt.Errorf("blob: s3 prefix: %w", err)
 	}
 
 	client := s3.New(s3.Options{
@@ -55,6 +69,7 @@ func NewS3Store(_ context.Context, cfg S3Config) (*s3Store, error) {
 	return &s3Store{
 		client: client,
 		bucket: cfg.Bucket,
+		prefix: cfg.Prefix,
 	}, nil
 }
 
@@ -62,6 +77,7 @@ func s3Err(op string) error {
 	return fmt.Errorf("blob: s3 %s: operation failed", op)
 }
 
+// validateTempToken validates a logical temp token "tmp/<64-hex>/<hex>".
 func validateTempToken(token string) error {
 	if !strings.HasPrefix(token, tempPrefix) {
 		return fmt.Errorf("%w: must start with tmp/ prefix", ErrInvalidArgument)
@@ -78,6 +94,40 @@ func validateTempToken(token string) error {
 		return fmt.Errorf("%w: invalid upload id component", ErrInvalidArgument)
 	}
 	return nil
+}
+
+// validateCommittedKey validates a logical committed key: exactly 64
+// lowercase hex characters with no separators.
+func validateCommittedKey(key string) error {
+	if len(key) != hexHashLen || !isHex(key) {
+		return fmt.Errorf("%w: committed key must be 64 lowercase hex characters", ErrInvalidArgument)
+	}
+	return nil
+}
+
+// validateLogicalKey accepts only store-managed logical keys: a strict temp
+// token or a committed content key. Foreign or arbitrary keys are rejected
+// before any S3 call, so no key outside the store's namespaces can be
+// addressed.
+func validateLogicalKey(key string) error {
+	if validateCommittedKey(key) == nil || validateTempToken(key) == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: key must be a temp token or a committed content key", ErrInvalidArgument)
+}
+
+// physical maps a validated logical key to the physical S3 key by applying
+// the mandatory namespace prefix. This is the only place where the logical
+// and physical key spaces meet.
+func (s *s3Store) physical(logical string) string {
+	return s.prefix + "/" + logical
+}
+
+// copySourceValue builds the URL-encoded CopySource value for the full
+// "bucket/physical-key" source. Each path segment is percent-encoded while
+// "/" separators are preserved, per the S3 CopyObject contract.
+func copySourceValue(bucket, physicalKey string) string {
+	return (&url.URL{Path: bucket + "/" + physicalKey}).EscapedPath()
 }
 
 func isHex(s string) bool {
@@ -150,12 +200,13 @@ func (s *s3Store) TempUpload(ctx context.Context, data io.Reader, _ int64) (stri
 		return "", fmt.Errorf("blob: s3 temp upload: id generation failed")
 	}
 
+	// Logical temp token; the physical object lives under "<prefix>/".
 	tempKey := tempPrefix + hashHex + "/" + uploadID
 
 	err = retryTransient(ctx, func() error {
 		_, e := s.client.PutObject(ctx, &s3.PutObjectInput{
 			Bucket:        aws.String(s.bucket),
-			Key:           aws.String(tempKey),
+			Key:           aws.String(s.physical(tempKey)),
 			Body:          bytes.NewReader(buf),
 			ContentLength: aws.Int64(int64(len(buf))),
 		})
@@ -176,13 +227,13 @@ func (s *s3Store) CommitTemp(ctx context.Context, tempToken string) (string, err
 	rest := tempToken[len(tempPrefix):]
 	hashHex, _, _ := strings.Cut(rest, "/")
 
-	srcKey := tempToken
-	dstKey := hashHex
+	srcKey := s.physical(tempToken)
+	dstKey := s.physical(hashHex)
 
 	err := retryTransient(ctx, func() error {
 		_, e := s.client.CopyObject(ctx, &s3.CopyObjectInput{
 			Bucket:     aws.String(s.bucket),
-			CopySource: aws.String(s.bucket + "/" + srcKey),
+			CopySource: aws.String(copySourceValue(s.bucket, srcKey)),
 			Key:        aws.String(dstKey),
 		})
 		return e
@@ -206,6 +257,7 @@ func (s *s3Store) CommitTemp(ctx context.Context, tempToken string) (string, err
 		return "", fmt.Errorf("blob: s3 commit temp: rolled back")
 	}
 
+	// Logical committed key: bare 64 lowercase hex, no namespace prefix.
 	return hashHex, nil
 }
 
@@ -216,7 +268,7 @@ func (s *s3Store) AbortTemp(ctx context.Context, tempToken string) error {
 
 	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(s.bucket),
-		Key:    aws.String(tempToken),
+		Key:    aws.String(s.physical(tempToken)),
 	})
 	if err != nil {
 		return s3Err("abort temp")
@@ -225,9 +277,12 @@ func (s *s3Store) AbortTemp(ctx context.Context, tempToken string) error {
 }
 
 func (s *s3Store) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	if err := validateLogicalKey(key); err != nil {
+		return nil, err
+	}
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
+		Key:    aws.String(s.physical(key)),
 	})
 	if err != nil {
 		if isS3NotFound(err) {
@@ -239,9 +294,12 @@ func (s *s3Store) Open(ctx context.Context, key string) (io.ReadCloser, error) {
 }
 
 func (s *s3Store) Delete(ctx context.Context, key string) error {
+	if err := validateLogicalKey(key); err != nil {
+		return err
+	}
 	_, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(s.bucket),
-		Key:    aws.String(key),
+		Key:    aws.String(s.physical(key)),
 	})
 	if err != nil {
 		return s3Err("delete")
@@ -249,6 +307,11 @@ func (s *s3Store) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
+// Ping verifies bucket reachability and prefix-level write and delete
+// permissions. It writes a unique zero-byte probe object under the configured
+// prefix and always attempts cleanup after a successful write, so no probe
+// object persists by design. Errors stay sanitized: no bucket, prefix, key,
+// or credential details are ever included.
 func (s *s3Store) Ping(ctx context.Context) error {
 	_, err := s.client.HeadBucket(ctx, &s3.HeadBucketInput{
 		Bucket: aws.String(s.bucket),
@@ -258,6 +321,35 @@ func (s *s3Store) Ping(ctx context.Context) error {
 			return fmt.Errorf("%w: bucket not found", ErrNotFound)
 		}
 		return s3Err("ping")
+	}
+
+	probeID, err := randomHex(16)
+	if err != nil {
+		return s3Err("ping")
+	}
+	// "ping/<random>" is deliberately not a valid logical key, so callers can
+	// never address the probe object through Open, Get, or Delete.
+	probeKey := s.physical(probePrefix + probeID)
+
+	_, err = s.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:        aws.String(s.bucket),
+		Key:           aws.String(probeKey),
+		Body:          bytes.NewReader(nil),
+		ContentLength: aws.Int64(0),
+	})
+	if err != nil {
+		if isS3NotFound(err) {
+			return fmt.Errorf("%w: bucket not found", ErrNotFound)
+		}
+		return s3Err("ping")
+	}
+
+	// Write succeeded — always attempt cleanup so no probe object persists.
+	if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: aws.String(s.bucket),
+		Key:    aws.String(probeKey),
+	}); err != nil {
+		return s3Err("ping cleanup")
 	}
 	return nil
 }

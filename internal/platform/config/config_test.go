@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/config"
@@ -42,7 +43,7 @@ func TestValidate_FailsOnEmptyConfig(t *testing.T) {
 	}
 	// All required fields should appear in the joined error.
 	errStr := err.Error()
-	for _, field := range []string{"HTTP_PORT", "POSTGRES_DSN", "S3_ENDPOINT", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_BUCKET", "S3_REGION"} {
+	for _, field := range []string{"HTTP_PORT", "POSTGRES_DSN", "S3_ENDPOINT", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_BUCKET", "S3_KEY_PREFIX", "S3_REGION"} {
 		if !contains(errStr, field) {
 			t.Errorf("error should mention %s, got: %s", field, errStr)
 		}
@@ -78,6 +79,50 @@ func TestValidate_ConverterOptional(t *testing.T) {
 	}
 }
 
+func TestValidate_S3KeyPrefixGrammar(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		prefix  string
+		wantErr bool
+	}{
+		{"task example", "vfs/alpha", false},
+		{"compose local value", "vfs/local", false},
+		{"single segment", "vfs", false},
+		{"hyphenated", "vfs/alpha-beta", false},
+		{"empty", "", true},
+		{"leading slash", "/vfs", true},
+		{"trailing slash", "vfs/", true},
+		{"repeated slash", "vfs//alpha", true},
+		{"uppercase", "VFS/alpha", true},
+		{"dots", "vfs/../alpha", true},
+		{"dot in segment", "vfs.alpha", true},
+		{"whitespace", "vfs alpha", true},
+		{"percent encoding", "vfs%2Falpha", true},
+		{"hyphen start segment", "vfs/-alpha", true},
+		{"underscore", "vfs_alpha", true},
+		{"max length", strings.Repeat("a", 128), false},
+		{"over max length", strings.Repeat("a", 129), true},
+	}
+
+	for _, tt := range tests {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c := populatedConfig()
+			c.S3KeyPrefix = tt.prefix
+			err := c.Validate()
+			if (err != nil) != tt.wantErr {
+				t.Errorf("Validate() with S3_KEY_PREFIX %q error = %v, wantErr %v", tt.prefix, err, tt.wantErr)
+			}
+			if tt.wantErr && err != nil && !contains(err.Error(), "S3_KEY_PREFIX") {
+				t.Errorf("validation error should mention S3_KEY_PREFIX, got: %s", err)
+			}
+		})
+	}
+}
+
 func TestFromEnv_PopulatesFields(t *testing.T) {
 	// Not parallel: modifies environment.
 	envs := map[string]string{
@@ -87,6 +132,7 @@ func TestFromEnv_PopulatesFields(t *testing.T) {
 		"S3_ACCESS_KEY_ID":     "ak",
 		"S3_SECRET_ACCESS_KEY": "sk",
 		"S3_BUCKET":            "bkt",
+		"S3_KEY_PREFIX":        "vfs/local",
 		"S3_REGION":            "eu-west-1",
 		"S3_USE_PATH_STYLE":    "true",
 		"CONVERTER_URL":        "http://converter:8081",
@@ -108,6 +154,9 @@ func TestFromEnv_PopulatesFields(t *testing.T) {
 	}
 	if !c.S3UsePathStyle {
 		t.Error("S3UsePathStyle should be true")
+	}
+	if c.S3KeyPrefix != "vfs/local" {
+		t.Errorf("S3KeyPrefix = %q, want 'vfs/local'", c.S3KeyPrefix)
 	}
 	if c.ConverterEndpoint != "http://converter:8081" {
 		t.Errorf("ConverterEndpoint = %q, want 'http://converter:8081'", c.ConverterEndpoint)
@@ -160,9 +209,10 @@ func TestFromEnv_ThenValidate_Passes(t *testing.T) {
 	os.Setenv("S3_ACCESS_KEY_ID", "k")
 	os.Setenv("S3_SECRET_ACCESS_KEY", "s")
 	os.Setenv("S3_BUCKET", "b")
+	os.Setenv("S3_KEY_PREFIX", "vfs/local")
 	os.Setenv("S3_REGION", "r")
 	defer func() {
-		for _, k := range []string{"HTTP_PORT", "POSTGRES_DSN", "S3_ENDPOINT", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_BUCKET", "S3_REGION"} {
+		for _, k := range []string{"HTTP_PORT", "POSTGRES_DSN", "S3_ENDPOINT", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_BUCKET", "S3_KEY_PREFIX", "S3_REGION"} {
 			os.Unsetenv(k)
 		}
 	}()
@@ -181,6 +231,7 @@ func populatedConfig() *config.Config {
 	c.S3AccessKeyID = "key"
 	c.S3SecretKey = "secret"
 	c.S3Bucket = "bucket"
+	c.S3KeyPrefix = "vfs/alpha"
 	c.S3Region = "us-east-1"
 	return c
 }

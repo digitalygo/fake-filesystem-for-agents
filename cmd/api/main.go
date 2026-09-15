@@ -84,6 +84,7 @@ func run() int {
 		Bucket:       cfg.S3Bucket,
 		Region:       cfg.S3Region,
 		UsePathStyle: cfg.S3UsePathStyle,
+		Prefix:       cfg.S3KeyPrefix,
 	}
 	store, err := blobStoreFn(ctx, s3Cfg)
 	if err != nil {

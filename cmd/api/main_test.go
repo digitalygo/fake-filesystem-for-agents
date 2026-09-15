@@ -1050,6 +1050,7 @@ func TestRun_WithConfig(t *testing.T) {
 	t.Setenv("S3_ACCESS_KEY_ID", "test")
 	t.Setenv("S3_SECRET_ACCESS_KEY", "test")
 	t.Setenv("S3_BUCKET", "test-bucket")
+	t.Setenv("S3_KEY_PREFIX", "vfs/local")
 	t.Setenv("S3_REGION", "us-east-1")
 	t.Setenv("S3_USE_PATH_STYLE", "true")
 
@@ -2551,10 +2552,10 @@ func TestHandlerArchiveJobStatus_FailedJob(t *testing.T) {
 	fjr.jobs = map[string]*repository.JobRecord{}
 	id := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 	fjr.jobs[id] = &repository.JobRecord{
-		ID:     id,
-		Kind:   domain.JobKindCreateZip,
-		Status: domain.JobStatusFailed,
-		ErrorText: "something went wrong",
+		ID:            id,
+		Kind:          domain.JobKindCreateZip,
+		Status:        domain.JobStatusFailed,
+		ErrorText:     "something went wrong",
 		ResultPayload: json.RawMessage(`{}`),
 	}
 

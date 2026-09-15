@@ -152,6 +152,7 @@ func newMockS3Store(t *testing.T, mockSrv *mockS3Server) (blob.Store, func()) {
 		Bucket:       "test-bucket",
 		Region:       "us-east-1",
 		UsePathStyle: true,
+		Prefix:       testS3Prefix,
 	})
 	if err != nil {
 		srv.Close()
@@ -161,6 +162,14 @@ func newMockS3Store(t *testing.T, mockSrv *mockS3Server) (blob.Store, func()) {
 	return store, func() {
 		srv.Close()
 	}
+}
+
+// testS3Prefix is the physical namespace used by all unit-level stores.
+const testS3Prefix = "vfs/local"
+
+// validHexKey returns a structurally valid logical committed key.
+func validHexKey() string {
+	return strings.Repeat("ab", 32)
 }
 
 type errorReader struct{}
@@ -192,6 +201,9 @@ func TestTempUploadCommitOpen(t *testing.T) {
 	if !strings.HasPrefix(token, "tmp/") {
 		t.Errorf("temp token should start with 'tmp/', got %q", token)
 	}
+	if strings.Contains(token, testS3Prefix) {
+		t.Errorf("temp token must stay logical, got %q", token)
+	}
 
 	key, err := store.CommitTemp(ctx, token)
 	if err != nil {
@@ -199,6 +211,12 @@ func TestTempUploadCommitOpen(t *testing.T) {
 	}
 	if key == "" {
 		t.Fatal("CommitTemp returned empty key")
+	}
+	if len(key) != 64 || strings.ContainsAny(key, "/-_") {
+		t.Errorf("committed key should be bare 64-char hex, got %q", key)
+	}
+	if strings.Contains(key, testS3Prefix) {
+		t.Errorf("committed key must stay logical and unprefixed, got %q", key)
 	}
 
 	rc, err := store.Open(ctx, key)
@@ -356,6 +374,7 @@ func TestPingFailure(t *testing.T) {
 		Endpoint: "http://127.0.0.1:19999",
 		Bucket:   "nonexistent",
 		Region:   "us-east-1",
+		Prefix:   testS3Prefix,
 	})
 	if err == nil {
 		if err := s.Ping(ctx); err == nil {
@@ -371,7 +390,7 @@ func TestOpenNotFound(t *testing.T) {
 	defer cleanup()
 
 	ctx := context.Background()
-	_, err := store.Open(ctx, "no-such-key-xyz")
+	_, err := store.Open(ctx, validHexKey())
 	if err == nil {
 		t.Fatal("Open on nonexistent key should fail")
 	}
@@ -387,7 +406,7 @@ func TestGetNotFound(t *testing.T) {
 	defer cleanup()
 
 	ctx := context.Background()
-	_, err := store.Get(ctx, "no-such-key-xyz")
+	_, err := store.Get(ctx, validHexKey())
 	if err == nil {
 		t.Fatal("Get on nonexistent key should fail")
 	}
@@ -478,7 +497,7 @@ func TestDeleteNonExistent(t *testing.T) {
 	defer cleanup()
 
 	ctx := context.Background()
-	err := store.Delete(ctx, "no-such-key-for-delete")
+	err := store.Delete(ctx, validHexKey())
 	if err != nil {
 		t.Fatalf("Delete on nonexistent key should not error (S3 semantics): %v", err)
 	}

@@ -93,6 +93,9 @@ func TestBlobTempUploadCommitLifecycle(t *testing.T) {
 	if key == "" {
 		t.Fatal("CommitTemp returned empty key")
 	}
+	if len(key) != 64 || strings.ContainsAny(key, "/-_ ") {
+		t.Errorf("committed key must be bare 64-char lowercase hex, got %q", key)
+	}
 
 	t.Run("temp token gone after commit", func(t *testing.T) {
 		_, err := store.Open(ctx, token)

@@ -3,6 +3,8 @@ package blob_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -122,6 +124,7 @@ func TestPutCleanupOnCommitFailure(t *testing.T) {
 		Bucket:       "test-bucket",
 		Region:       "us-east-1",
 		UsePathStyle: true,
+		Prefix:       testS3Prefix,
 	})
 	if err != nil {
 		t.Fatalf("NewS3Store: %v", err)
@@ -141,8 +144,8 @@ func TestPutCleanupOnCommitFailure(t *testing.T) {
 	if deletedKey == "" {
 		t.Error("AbortTemp should have been called to clean up temp object")
 	}
-	if !strings.HasPrefix(deletedKey, "tmp/") {
-		t.Errorf("deleted key should be a temp key with tmp/ prefix, got %q", deletedKey)
+	if !strings.HasPrefix(deletedKey, testS3Prefix+"/tmp/") {
+		t.Errorf("deleted key should be a physical temp key under %s, got %q", testS3Prefix, deletedKey)
 	}
 }
 
@@ -162,12 +165,13 @@ func TestErrorsDoNotLeakInternals(t *testing.T) {
 		{"TempUpload", func() error { _, e := store.TempUpload(ctx, bytes.NewReader([]byte("x")), 1); return e }()},
 		{"CommitTemp", func() error { _, e := store.CommitTemp(ctx, token); return e }()},
 		{"AbortTemp", func() error { return store.AbortTemp(ctx, token) }()},
-		{"Open", func() error { _, e := store.Open(ctx, "k"); return e }()},
-		{"Delete", func() error { return store.Delete(ctx, "k") }()},
+		{"Open", func() error { _, e := store.Open(ctx, validHexKey()); return e }()},
+		{"Get", func() error { _, e := store.Get(ctx, validHexKey()); return e }()},
+		{"Delete", func() error { return store.Delete(ctx, validHexKey()) }()},
 		{"Ping", func() error { return store.Ping(ctx) }()},
 	}
 
-	forbidden := []string{"test-bucket", "test-key", "test-secret", "PutObject", "CopyObject", "StatusCode", "RequestID", "HostID"}
+	forbidden := []string{"test-bucket", "test-key", "test-secret", testS3Prefix, "PutObject", "CopyObject", "StatusCode", "RequestID", "HostID"}
 
 	for _, lc := range leakChecks {
 		lc := lc
@@ -241,7 +245,7 @@ func TestCommitTempRollbackOnDeleteFailure(t *testing.T) {
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 		case http.MethodDelete:
-			if strings.HasPrefix(key, "tmp/") {
+			if strings.HasPrefix(key, testS3Prefix+"/tmp/") {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
@@ -262,6 +266,7 @@ func TestCommitTempRollbackOnDeleteFailure(t *testing.T) {
 		Bucket:       "test-bucket",
 		Region:       "us-east-1",
 		UsePathStyle: true,
+		Prefix:       testS3Prefix,
 	})
 	if err != nil {
 		t.Fatalf("NewS3Store: %v", err)
@@ -282,7 +287,8 @@ func TestCommitTempRollbackOnDeleteFailure(t *testing.T) {
 		t.Errorf("CommitTemp should return empty key on failure, got %q", key)
 	}
 
-	_, openErr := store.Open(ctx, key)
+	dstHash := sha256.Sum256(content)
+	_, openErr := store.Open(ctx, hex.EncodeToString(dstHash[:]))
 	if openErr == nil {
 		t.Error("destination key should not exist after rollback")
 	}
@@ -373,6 +379,7 @@ func TestTempUploadRetryOnTransientError(t *testing.T) {
 		Bucket:       "test-bucket",
 		Region:       "us-east-1",
 		UsePathStyle: true,
+		Prefix:       testS3Prefix,
 	})
 	if err != nil {
 		t.Fatalf("NewS3Store: %v", err)
@@ -430,6 +437,7 @@ func TestTempUploadNoRetryOnNonTransient(t *testing.T) {
 		Bucket:       "test-bucket",
 		Region:       "us-east-1",
 		UsePathStyle: true,
+		Prefix:       testS3Prefix,
 	})
 	if err != nil {
 		t.Fatalf("NewS3Store: %v", err)
@@ -476,6 +484,7 @@ func TestCommitTempFailsWhenAllDeletesFail(t *testing.T) {
 		Bucket:       "test-bucket",
 		Region:       "us-east-1",
 		UsePathStyle: true,
+		Prefix:       testS3Prefix,
 	})
 	if err != nil {
 		t.Fatalf("NewS3Store: %v", err)

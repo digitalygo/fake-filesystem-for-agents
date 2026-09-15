@@ -52,6 +52,7 @@ func newBlobStore(t *testing.T) blob.Store {
 
 	endpoint := envOrDefault("S3_ENDPOINT", "http://localhost:8333")
 	bucket := envOrDefault("S3_BUCKET", "vfs-blobs")
+	prefix := envOrDefault("S3_KEY_PREFIX", "vfs/local")
 
 	cfg := blob.S3Config{
 		Endpoint:     endpoint,
@@ -60,6 +61,7 @@ func newBlobStore(t *testing.T) blob.Store {
 		Bucket:       bucket,
 		Region:       envOrDefault("S3_REGION", "us-east-1"),
 		UsePathStyle: envOrDefault("S3_USE_PATH_STYLE", "true") == "true",
+		Prefix:       prefix,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
