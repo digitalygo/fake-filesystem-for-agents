@@ -22,6 +22,12 @@ jobs:
       - name: lint
         run: make lint
 
+      - name: compile Python gate sources
+        run: python3 -m py_compile .github/scripts/docker-publish.py .github/scripts/tests/*.py
+
+      - name: Python gate tests
+        run: python3 -m unittest discover -s .github/scripts/tests -v
+
       - name: compose config
         run: docker compose config
 
@@ -36,6 +42,9 @@ jobs:
 
       - name: build migrate
         run: docker build --target migrate .
+
+      - name: build converter
+        run: docker build --target converter .
 
       - name: upload coverage
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
