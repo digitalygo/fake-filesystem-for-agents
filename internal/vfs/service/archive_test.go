@@ -967,8 +967,8 @@ func TestExtractZipFromBlob_TooLarge(t *testing.T) {
 	blob.store["tmp/large/0001"] = big
 
 	_, err := svc.ExtractZipFromBlob(context.Background(), "tmp/large/0001", "/")
-	if err == nil {
-		t.Fatal("expected error for oversized staged blob")
+	if err == nil || !strings.Contains(err.Error(), "staged zip exceeds size limit") {
+		t.Fatalf("expected size rejection for oversized staged blob, got %v", err)
 	}
 }
 
@@ -1955,13 +1955,13 @@ func TestExtractZip_AllDocFormatsWithConverter(t *testing.T) {
 	zw := zip.NewWriter(&buf)
 
 	formatEntries := map[string][]byte{
-		"binary.pdf":      {0x25, 0x50, 0x44, 0x46, 0x00},
-		"binary.docx":     {0x50, 0x4B, 0x03, 0x04},
-		"binary.odt":      {0x50, 0x4B, 0x03, 0x04},
-		"binary.rtf":      {0x7B, 0x5C, 0x72, 0x74}, // {\rt — binary-ish
-		"binary.html":     []byte("<html>text</html>"), // valid UTF-8, takes text path
-		"binary.csv":      []byte("a,b,c\n"),           // valid UTF-8, takes text path
-		"binary.md":       []byte("# md\n"),            // valid UTF-8, takes text path
+		"binary.pdf":  {0x25, 0x50, 0x44, 0x46, 0x00},
+		"binary.docx": {0x50, 0x4B, 0x03, 0x04},
+		"binary.odt":  {0x50, 0x4B, 0x03, 0x04},
+		"binary.rtf":  {0x7B, 0x5C, 0x72, 0x74},    // {\rt — binary-ish
+		"binary.html": []byte("<html>text</html>"), // valid UTF-8, takes text path
+		"binary.csv":  []byte("a,b,c\n"),           // valid UTF-8, takes text path
+		"binary.md":   []byte("# md\n"),            // valid UTF-8, takes text path
 	}
 
 	for name, data := range formatEntries {
