@@ -300,7 +300,10 @@ var querySelectNodes = `
 	       n.node_kind, n.content_text, n.blob_id::text,
 	       n.size_bytes, n.mime_type, n.checksum_sha256::text,
 	       n.created_at, n.updated_at
-	FROM vfs_nodes n
+	FROM (SELECT visible.* FROM vfs_nodes visible
+          WHERE NOT EXISTS (SELECT 1 FROM vfs_managed_scopes managed
+            WHERE visible.absolute_path = managed.root_path
+               OR starts_with(visible.absolute_path, managed.root_path || '/'))) n
 `
 
 func findNodeByPath(ctx context.Context, q querier, absolutePath string) (*VFSNode, error) {

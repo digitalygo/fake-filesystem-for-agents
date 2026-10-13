@@ -24,6 +24,7 @@ import (
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/db"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/httpserver"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/domain"
+	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/managed"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/repository"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/service"
 )
@@ -92,6 +93,11 @@ func run() int {
 		return 1
 	}
 
+	principals, err := managed.ParsePrincipals(os.Getenv("FFS_MANAGED_CREDENTIALS"))
+	if err != nil {
+		slog.Error("managed configuration invalid", "error", err)
+		return 1
+	}
 	repo := repository.NewPostgres(pool)
 	jobRepo := repository.NewPostgresJobRepo(pool)
 	svc := service.New(repo, store)
@@ -110,6 +116,8 @@ func run() int {
 		archiveEnabled: cfg.ArchiveJobsEnabled,
 		jobRepo:        jobRepo,
 	}
+
+	mux.Handle("/v1/managed/", managed.NewHandler(managed.NewStore(pool), principals))
 
 	// Operational endpoints.
 	mux.HandleFunc("GET /healthz", h.healthz)

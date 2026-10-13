@@ -116,6 +116,9 @@ type ZipCreateResult struct {
 // The target path must end in .zip and must not already exist.
 // The source path can be a file or a directory.
 func (s *Service) CreateZip(ctx context.Context, sourcePath, targetPath string) (*ZipCreateResult, error) {
+	if err := s.checkLegacy(ctx, true, sourcePath, targetPath); err != nil {
+		return nil, NewCommandError("managed namespace access denied")
+	}
 	normalizedSrc, err := vfspath.Validate(sourcePath)
 	if err != nil {
 		return nil, NewCommandError("create_zip: invalid source: " + err.Error())
@@ -293,6 +296,9 @@ func computeZipRelPath(srcRoot string, node *repository.VFSNode) string {
 // ExtractZip reads a zip file stored in the VFS and extracts its entries into
 // the destination directory using safe extraction rules.
 func (s *Service) ExtractZip(ctx context.Context, sourcePath, destDir string) (*ArchiveJobResult, error) {
+	if err := s.checkLegacy(ctx, true, sourcePath, destDir); err != nil {
+		return nil, NewCommandError("managed namespace access denied")
+	}
 	normalizedSrc, err := vfspath.Validate(sourcePath)
 	if err != nil {
 		return nil, NewCommandError("extract_zip: invalid source: " + err.Error())
@@ -332,6 +338,9 @@ func (s *Service) ExtractZip(ctx context.Context, sourcePath, destDir string) (*
 
 // extractZipData is the shared extraction logic for both VFS-sourced and uploaded zip data.
 func (s *Service) extractZipData(ctx context.Context, data []byte, compressedSize int64, destDir string) (*ArchiveJobResult, error) {
+	if err := s.checkLegacy(ctx, true, destDir); err != nil {
+		return nil, NewCommandError("managed namespace access denied")
+	}
 	readerAt := bytes.NewReader(data)
 	zr, err := zip.NewReader(readerAt, int64(len(data)))
 	if err != nil {
@@ -861,6 +870,9 @@ func (s *Service) StageUploadedZipBlob(ctx context.Context, data []byte) (string
 // and aborts the temp object. Used by the worker for upload-extract jobs.
 // Cleanup always uses a fresh context so caller cancellation cannot block it.
 func (s *Service) ExtractZipFromBlob(ctx context.Context, stagingToken, destDir string) (*ArchiveJobResult, error) {
+	if err := s.checkLegacy(ctx, true, destDir); err != nil {
+		return nil, NewCommandError("managed namespace access denied")
+	}
 	// Ensure cleanup always runs with a background context.
 	defer s.abortTempBestEffort(stagingToken)
 

@@ -250,7 +250,7 @@ docker run --rm \
   --env API_HOST="api" \
   --env API_PORT="8080" \
   "${GO_IMAGE}" \
-  go test -tags=feature -count=1 -timeout 120s -v -coverpkg=${MODULE_PATH}/... -coverprofile=/workspace/coverage/feature.out ./tests/feature/ 2>&1 | sed 's/^/  /' || GO_FEATURE_RC=$?
+  go test -tags=feature -count=1 -timeout 120s -v -coverpkg=${MODULE_PATH}/... -coverprofile=/workspace/coverage/feature.out ./tests/feature/ ./internal/vfs/managed/ 2>&1 | sed 's/^/  /' || GO_FEATURE_RC=$?
 if [ "${GO_FEATURE_RC}" -eq 0 ]; then
   pass "Go feature tests passed"
 else

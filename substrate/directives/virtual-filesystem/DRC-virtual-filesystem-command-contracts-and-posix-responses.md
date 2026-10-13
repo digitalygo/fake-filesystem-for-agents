@@ -188,3 +188,15 @@ Define the command surface that agents and internal services use to interact wit
 - Do not return host filesystem paths, database table names, or storage backend internals.
 - Do not implement implicit directory merge behavior in the first milestone.
 - Do not use terminal-width-dependent formatting that changes output from one environment to another.
+
+
+## Structured managed integration exception
+
+The authenticated `/v1/managed/{namespace}/{workspace_id}` service API described
+in `docs/managed-api.md` exposes a separately generated opaque service handle,
+never a SQL node ID. Its JSON revision/CAS/receipt/lease contracts are independent
+from legacy shell responses. Managed roots are inaccessible through legacy
+commands, including recursive parents and conversion/archive side effects;
+non-managed shell behavior is unchanged. Markdown still resides only in the
+existing FFS PostgreSQL nodes. This exception does not expose database internals,
+blob keys, or an alternative document store.

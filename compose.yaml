@@ -220,6 +220,8 @@ services:
       S3_REGION: us-east-1
       S3_USE_PATH_STYLE: "true"
       CONVERTER_URL: http://converter:8080
+      # Hashes/scopes of infrastructure-provisioned service credentials. Empty disables managed access.
+      FFS_MANAGED_CREDENTIALS: ${FFS_MANAGED_CREDENTIALS:-}
       # ARCHIVE_JOBS_ENABLED controls the async archive job subsystem.
       # Set to "true" to enable create_zip, extract_zip, and upload-extract routes.
       # Defaults to false (disabled). Override with ARCHIVE_JOBS_ENABLED=true in shell/env.

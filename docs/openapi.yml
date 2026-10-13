@@ -884,6 +884,36 @@ paths:
 
 # ── component schemas ──────────────────────────────────────────────────────
 
+  /v1/managed/{namespace}/{workspace_id}/scope:
+    $ref: './managed-openapi.yml#/paths/~1v1~1managed~1{namespace}~1{workspace_id}~1scope'
+
+  /v1/managed/{namespace}/{workspace_id}/documents:
+    $ref: './managed-openapi.yml#/paths/~1v1~1managed~1{namespace}~1{workspace_id}~1documents'
+
+  /v1/managed/{namespace}/{workspace_id}/documents/{handle}:
+    $ref: './managed-openapi.yml#/paths/~1v1~1managed~1{namespace}~1{workspace_id}~1documents~1{handle}'
+
+  /v1/managed/{namespace}/{workspace_id}/inventory:
+    $ref: './managed-openapi.yml#/paths/~1v1~1managed~1{namespace}~1{workspace_id}~1inventory'
+
+  /v1/managed/{namespace}/{workspace_id}/leases/resource:
+    $ref: './managed-openapi.yml#/paths/~1v1~1managed~1{namespace}~1{workspace_id}~1leases~1resource'
+
+  /v1/managed/{namespace}/{workspace_id}/leases/acquire:
+    $ref: './managed-openapi.yml#/paths/~1v1~1managed~1{namespace}~1{workspace_id}~1leases~1acquire'
+
+  /v1/managed/{namespace}/{workspace_id}/leases/renew:
+    $ref: './managed-openapi.yml#/paths/~1v1~1managed~1{namespace}~1{workspace_id}~1leases~1renew'
+
+  /v1/managed/{namespace}/{workspace_id}/leases/release:
+    $ref: './managed-openapi.yml#/paths/~1v1~1managed~1{namespace}~1{workspace_id}~1leases~1release'
+
+  /v1/managed/{namespace}/{workspace_id}/mutations:
+    $ref: './managed-openapi.yml#/paths/~1v1~1managed~1{namespace}~1{workspace_id}~1mutations'
+
+  /v1/managed/{namespace}/{workspace_id}/mutations/{mutation_id}:
+    $ref: './managed-openapi.yml#/paths/~1v1~1managed~1{namespace}~1{workspace_id}~1mutations~1{mutation_id}'
+
 components:
   schemas:
     HealthResponse:
