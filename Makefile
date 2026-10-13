@@ -1,6 +1,6 @@
 .PHONY: fmt test up down logs lint smoke
 
-GO_IMAGE := golang:1.26.6-alpine3.24@sha256:3889b425f035be855a72fb4755265311293b6d414521f0a519d819df32222d83
+GO_IMAGE := golang:1.26.9-alpine3.24@sha256:3082400e369fa24d5fc60bca20edab3f6d604e0c5a690ec66b295eff4dd87ade
 REPO_ROOT := $(shell pwd)
 GO_UID := $(shell id -u)
 GO_GID := $(shell id -g)

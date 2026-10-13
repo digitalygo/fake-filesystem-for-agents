@@ -12,7 +12,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 COMPOSE_FILE="${REPO_ROOT}/compose.yaml"
 HEALTH_TIMEOUT=90
-GO_IMAGE="golang:1.26.6-alpine3.24@sha256:3889b425f035be855a72fb4755265311293b6d414521f0a519d819df32222d83"
+GO_IMAGE="golang:1.26.9-alpine3.24@sha256:3082400e369fa24d5fc60bca20edab3f6d604e0c5a690ec66b295eff4dd87ade"
 MODULE_PATH="github.com/digitalygo/fake-filesystem-for-agents"
 
 PASS=0
