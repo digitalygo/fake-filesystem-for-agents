@@ -333,16 +333,15 @@ func (s *Service) ExtractZip(ctx context.Context, sourcePath, destDir string) (*
 		return nil, fmt.Errorf("extract_zip: %w", err)
 	}
 
-	return s.extractZipData(ctx, zipData, int64(len(zipData)), normalizedDst)
+	return s.extractZipReader(ctx, bytes.NewReader(zipData), int64(len(zipData)), normalizedDst)
 }
 
-// extractZipData is the shared extraction logic for both VFS-sourced and uploaded zip data.
-func (s *Service) extractZipData(ctx context.Context, data []byte, compressedSize int64, destDir string) (*ArchiveJobResult, error) {
+// extractZipReader is shared by VFS-sourced data and disk-spooled uploads.
+func (s *Service) extractZipReader(ctx context.Context, readerAt io.ReaderAt, size int64, destDir string) (*ArchiveJobResult, error) {
 	if err := s.checkLegacy(ctx, true, destDir); err != nil {
 		return nil, NewCommandError("managed namespace access denied")
 	}
-	readerAt := bytes.NewReader(data)
-	zr, err := zip.NewReader(readerAt, int64(len(data)))
+	zr, err := zip.NewReader(readerAt, size)
 	if err != nil {
 		return nil, NewCommandError(fmt.Sprintf("archive: invalid zip data: %v", err))
 	}
@@ -868,13 +867,16 @@ func (s *Service) StageUploadedZipBlob(ctx context.Context, data []byte) (string
 
 // ExtractZipFromBlob reads a temp-staged zip blob by its temp token, extracts it,
 // and aborts the temp object. Used by the worker for upload-extract jobs.
+// stagingToken must be the trusted, job-owned token returned by StageUploadedZipBlob.
 // Cleanup always uses a fresh context so caller cancellation cannot block it.
 func (s *Service) ExtractZipFromBlob(ctx context.Context, stagingToken, destDir string) (*ArchiveJobResult, error) {
+	// Take responsibility for the job's staging object even if authorization fails.
+	// Registering cleanup does not open the archive or access the destination.
+	defer s.abortTempBestEffort(stagingToken)
+
 	if err := s.checkLegacy(ctx, true, destDir); err != nil {
 		return nil, NewCommandError("managed namespace access denied")
 	}
-	// Ensure cleanup always runs with a background context.
-	defer s.abortTempBestEffort(stagingToken)
 
 	normalizedDst, err := vfspath.Validate(destDir)
 	if err != nil {
@@ -889,16 +891,16 @@ func (s *Service) ExtractZipFromBlob(ctx context.Context, stagingToken, destDir 
 	}
 	defer rc.Close()
 
-	zipData, err := io.ReadAll(io.LimitReader(rc, MaxZipTotalSizeBytes+1))
+	// ZIP needs random access. Spool the bounded stream instead of repeatedly
+	// growing and copying an archive-sized heap buffer, including for rejection.
+	zipFile, size, err := spoolStagedArchive(ctx, rc)
 	if err != nil {
-		return nil, fmt.Errorf("archive: read staging blob: %w", err)
+		return nil, err
 	}
-	if int64(len(zipData)) > MaxZipTotalSizeBytes {
-		return nil, NewCommandError("archive: staged zip exceeds size limit")
-	}
+	defer removeArchiveTemp(zipFile)
 
 	// Extract.
-	result, err := s.extractZipData(ctx, zipData, int64(len(zipData)), normalizedDst)
+	result, err := s.extractZipReader(ctx, zipFile, size, normalizedDst)
 
 	return result, err
 }

@@ -15,7 +15,10 @@ func TestLegacyCannotReadMutateOrExfiltrateManagedContent(t *testing.T) {
 	s, scope, p := setup(t)
 	r := create(t, s, scope, p, "inbox/secret.md", "raw", "secret needle", "create")
 	repo := repository.NewPostgres(s.pool)
-	svc := service.New(repo, nil)
+	blobs := newLegacyArchiveBlob(t)
+	svc := service.New(repo, blobs)
+	stagingToken := stageLegacyArchive(t, svc)
+	unrelatedToken := stageLegacyArchive(t, svc)
 	full := scope.root() + "/inbox/secret.md"
 	node, err := repo.FindByPath(ctx, full)
 	if err != nil || node != nil {
@@ -63,8 +66,11 @@ func TestLegacyCannotReadMutateOrExfiltrateManagedContent(t *testing.T) {
 	if _, err = svc.ExtractZip(ctx, "/source.zip", scope.root()); err == nil {
 		t.Fatal("extract allowed")
 	}
-	if _, err = svc.ExtractZipFromBlob(ctx, "staged", scope.root()); err == nil {
+	if _, err = svc.ExtractZipFromBlob(ctx, stagingToken, scope.root()); err == nil {
 		t.Fatal("upload extract allowed")
+	}
+	if blobs.abortCalls != 1 || blobs.staged[stagingToken] != nil || blobs.staged[unrelatedToken] == nil {
+		t.Fatal("denied upload did not clean up exactly its own staging object", blobs.abortCalls)
 	}
 	for _, fn := range []func() (service.CommandResult, error){func() (service.CommandResult, error) { return svc.ReadFile(ctx, full, 0, 0) }, func() (service.CommandResult, error) { return svc.Grep(ctx, "needle", "/", false, false, "", 200) }, func() (service.CommandResult, error) { return svc.Glob(ctx, "/**/*.md", 1000) }, func() (service.CommandResult, error) { return svc.GetFileMetadata(ctx, full) }} {
 		out, err := fn()

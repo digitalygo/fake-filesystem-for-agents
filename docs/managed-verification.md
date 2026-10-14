@@ -254,7 +254,92 @@ passed; build metadata confirms Go 1.26.9, with the applicable linked x/text and
 x/sync versions matching v0.41.0 and v0.22.0. The post-patch govulncheck source scan
 reports no vulnerabilities.
 
-The two individually measured race-memory failures above remain an explicit
-local verification limit. Docker remains unavailable locally. The follow-up's
-final published commit must pass the existing full Docker/Compose CI workflow;
-the successful initial feature-head CI is not substituted for that check.
+At that stage, the two individually measured race-memory failures above remained
+an explicit local verification limit. The review remediation below supersedes
+that race limitation. Docker remains unavailable locally; each published commit
+still needs the existing full Docker/Compose CI workflow, and an older successful
+CI run is not substituted for that check.
+
+## Review remediation: staging cleanup and bounded archive reads (2026-10-14)
+
+The confirmed managed-denial leak is fixed by registering cleanup of the trusted,
+job-owned staging token before checking destination authorization. The denial
+still happens before any archive open, ZIP parsing, or destination write. Cleanup
+uses its existing fresh, ten-second context, so cancellation of the request or
+job cannot suppress it. Direct, cancelled, and worker regressions verify one
+abort of the owned token, preservation of a second staged upload, zero archive
+opens, and unchanged VFS nodes. The original independent review reproducer now
+passes unchanged. The real-PostgreSQL managed-denial fixture now stages actual
+ZIPs instead of supplying a nil blob dependency and a fabricated token.
+
+Memory profiling of the unchanged large fixtures confirmed unnecessary production
+allocation: `io.ReadAll` allocated about 1,312 MiB while reading each 600 MiB
+boundary input. Two narrow changes remove that overhead:
+
+- The upload handler rejects an oversized `multipart.FileHeader.Size` measured
+  by the server's parser before opening or copying the uploaded file. Its bounded
+  read and byte-count check remain in place for accepted files.
+- Uploaded staging blobs are copied through a cancellation-aware, bounded reader
+  into a private 0600 temporary file. Shared extraction now accepts `io.ReaderAt`,
+  preserving the existing ZIP validation and extraction rules without retaining
+  another archive-sized heap buffer. At most 600 MiB plus one sentinel byte is
+  copied. All returns close/remove the temporary file and abort the original
+  job-owned staging object.
+
+Regressions exercise the actual 600 MiB, 600 MiB+1, and 600 MiB+10 boundaries;
+malformed/truncated ZIPs; exact successful content; injected temporary-file
+creation, source-read, destination-write, and close failures; cancellation before
+and during reading; and removal of temporary files. No existing large input,
+assertion, or skip changed. SHA-256 checks confirm that both original test files
+(`cmd/api/main_test.go`, `internal/vfs/service/archive_test.go`) match the
+pre-remediation copies exactly.
+
+The after-change allocation profiles show about 7.6 MiB total sampled allocations
+for the API boundary and 1,202 MiB for the service boundary. The latter still
+includes both unchanged 600 MiB test-fixture allocations (input and fake-reader
+string copy). These are allocation/heap measurements, not a claim that temporary
+storage never consumes memory: the supplied Compose API uses a 1 GiB `/tmp`
+tmpfs and a 2 GiB memory limit. Operators must retain sufficient writable
+temporary-storage capacity for the bounded spool.
+
+### Newly executed verification
+
+With Go 1.26.9 and disposable PostgreSQL 18.3:
+
+```sh
+export FFS_TEST_DSN="$DATABASE_URL" POSTGRES_DSN="$DATABASE_URL"
+unset GOGC GOMEMLIMIT GOMAXPROCS GORACE GOFLAGS
+go test -race -p=1 -count=1 -v ./...
+go test -p=1 -count=1 -coverpkg=./... -coverprofile=full-normal.cover ./...
+go vet ./...
+go vet -tags=feature ./tests/feature
+go build ./cmd/api ./cmd/migrate ./cmd/converter
+go mod verify
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts/tests -v
+# After applying the embedded migrations to the disposable database:
+go test -race -tags=feature -count=10 -run '^TestArchiveJobConcurrentPolling$' ./tests/feature
+```
+
+The **complete race suite passed**, exit 0 in 193.32 seconds, with no skipped
+tests or reduced fixtures. `-p=1` serializes packages, as the existing coverage
+runner does; no GC, heap, CPU, or race-detector caps were set. Both original large
+tests passed, as did `TestCreateZip_TooManyEntries`. Sampled peak process RSS was
+86,828 KiB for API tests and 3,245,176 KiB for service tests; the unrelated
+converter package peaked at 3,861,392 KiB and also passed.
+
+The preceding default package-parallel full-race attempt is retained as a failed
+run: both archive boundaries passed, but `cmd/converter` received SIGKILL while
+packages ran concurrently. No race report was emitted. Cgroup limit/OOM counters
+remain unavailable, so the precise host kill mechanism is not asserted. This
+failed attempt is distinct from the subsequent complete serialized-package pass.
+
+The complete normal suite passed at **90.6%** statement coverage. All 34 production
+statements intersecting the remediation diff were covered; `ExtractZipFromBlob`
+and every new spool helper have **100%** statement coverage. Vet, feature-tagged
+vet, all three native builds, module checksum verification, all **123 Python
+gate tests**, ten real-PostgreSQL polling race repetitions, actionlint, shell
+syntax, and diff checks passed. Default golangci-lint still reports the prior
+debt (75 reported issues on both baseline and modified trees); lint restricted
+to this remediation patch reports zero issues. The same four pre-existing
+unformatted Go files are unchanged. These new local results do not claim a
+Docker/Compose or published-commit CI pass.

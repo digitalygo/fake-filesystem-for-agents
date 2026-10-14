@@ -696,6 +696,12 @@ func (h *handler) archiveUploadExtract(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, archiveJobResponse{Response: "only .zip files are accepted"})
 		return
 	}
+	// ParseMultipartForm measured the actual file bytes, so reject an oversized
+	// upload before allocating another archive-sized buffer to read it.
+	if fileHeader.Size > service.MaxZipTotalSizeBytes {
+		writeJSON(w, http.StatusBadRequest, archiveJobResponse{Response: "uploaded file exceeds size limit"})
+		return
+	}
 
 	f, err := fileHeader.Open()
 	if err != nil {
