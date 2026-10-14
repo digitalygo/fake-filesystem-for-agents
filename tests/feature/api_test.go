@@ -701,7 +701,10 @@ func TestHTTPCommands_AdditionalCoverage(t *testing.T) {
 
 	// binary endpoint on directory.
 	t.Run("binary directory", func(t *testing.T) {
-		resp, _ := httpClient().Get(apiBaseURL() + "/v1/filesystem/binary?path=" + testDir)
+		resp, err := httpClient().Get(apiBaseURL() + "/v1/filesystem/binary?path=" + testDir)
+		if err != nil {
+			t.Fatal(err)
+		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Errorf("binary dir: expected 200, got %d", resp.StatusCode)

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/converter"
-	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/blob"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/domain"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/repository"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/vfs/service"
@@ -31,50 +30,6 @@ type hRepo struct {
 	rootOK  bool
 	findErr error
 }
-
-// ── fake job repository for handler tests ───────────────────────────────────
-
-type fakeJobRepo struct {
-	jobs      map[string]*repository.JobRecord
-	findErr   error
-	createErr error
-}
-
-func (r *fakeJobRepo) CreateJob(_ context.Context, job *repository.JobRecord) error {
-	if r.createErr != nil {
-		return r.createErr
-	}
-	if r.jobs == nil {
-		r.jobs = map[string]*repository.JobRecord{}
-	}
-	job.ID = fmt.Sprintf("job-%d", len(r.jobs)+1)
-	cp := *job
-	r.jobs[job.ID] = &cp
-	return nil
-}
-func (r *fakeJobRepo) FindJob(_ context.Context, jobID string) (*repository.JobRecord, error) {
-	if r.findErr != nil {
-		return nil, r.findErr
-	}
-	j, ok := r.jobs[jobID]
-	if !ok {
-		return nil, nil
-	}
-	cp := *j
-	return &cp, nil
-}
-func (r *fakeJobRepo) ClaimNextPending(_ context.Context, _ string, _ time.Duration) (*repository.JobRecord, error) {
-	return nil, nil
-}
-func (r *fakeJobRepo) UpdateJob(_ context.Context, job *repository.JobRecord) error {
-	if r.jobs == nil {
-		r.jobs = map[string]*repository.JobRecord{}
-	}
-	r.jobs[job.ID] = job
-	return nil
-}
-
-var _ repository.JobRepository = (*fakeJobRepo)(nil)
 
 // ── rest of fake VFS repository ─────────────────────────────────────────────
 
@@ -285,56 +240,6 @@ func (t *hTx) Ping(ctx context.Context) error                     { return t.rep
 func (t *hTx) Commit(ctx context.Context) error                   { return nil }
 func (t *hTx) Rollback(ctx context.Context) error                 { return nil }
 func (t *hTx) BeginTx(ctx context.Context) (repository.Tx, error) { return nil, nil }
-
-// ── fake blob store for handler tests ──────────────────────────────────────
-
-type hBlob struct {
-	data          map[string][]byte
-	pingErr       error
-	openErr       error
-	tempUploadErr error
-}
-
-func (b *hBlob) Ping(_ context.Context) error { return b.pingErr }
-func (b *hBlob) Put(_ context.Context, data io.Reader, _ int64) (string, error) {
-	d, _ := io.ReadAll(data)
-	key := "put-key-" + fmt.Sprintf("%d", len(b.data))
-	if b.data == nil {
-		b.data = map[string][]byte{}
-	}
-	b.data[key] = d
-	return key, nil
-}
-func (b *hBlob) Get(_ context.Context, key string) (io.ReadCloser, error) {
-	d, ok := b.data[key]
-	if !ok {
-		return nil, blob.ErrNotFound
-	}
-	return io.NopCloser(bytes.NewReader(d)), nil
-}
-func (b *hBlob) Open(_ context.Context, key string) (io.ReadCloser, error) {
-	if b.openErr != nil {
-		return nil, b.openErr
-	}
-	return b.Get(context.Background(), key)
-}
-func (b *hBlob) Delete(_ context.Context, _ string) error { return nil }
-func (b *hBlob) TempUpload(_ context.Context, d io.Reader, _ int64) (string, error) {
-	if b.tempUploadErr != nil {
-		return "", b.tempUploadErr
-	}
-	data, _ := io.ReadAll(d)
-	key := "tmp/aaaa/bbbb"
-	if b.data == nil {
-		b.data = map[string][]byte{}
-	}
-	b.data[key] = data
-	return key, nil
-}
-func (b *hBlob) CommitTemp(_ context.Context, _ string) (string, error) {
-	return "committed-key", nil
-}
-func (b *hBlob) AbortTemp(_ context.Context, _ string) error { return nil }
 
 // ── handler test helper ────────────────────────────────────────────────────
 
@@ -2491,6 +2396,23 @@ func TestHandlerArchiveUploadExtract_Success(t *testing.T) {
 	if ar.Status != "received" {
 		t.Errorf("expected received, got %s", ar.Status)
 	}
+	job := waitArchiveJob(t, h.jobRepo, ar.JobID, domain.JobStatusPending)
+	var payload map[string]string
+	if err := json.Unmarshal(job.RequestPayload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["destination"] != "/" || payload["staging_token"] == "" {
+		t.Fatalf("invalid staged job payload: %v", payload)
+	}
+	reader, err := h.blob.Open(context.Background(), payload["staging_token"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	staged, err := io.ReadAll(reader)
+	if err != nil || !bytes.Equal(staged, zipBuf.Bytes()) {
+		t.Fatalf("staged archive differs from upload: %v", err)
+	}
 }
 
 func TestHandlerArchiveUploadExtract_TooManyFiles(t *testing.T) {
@@ -2524,21 +2446,34 @@ func TestHandlerArchiveUploadExtract_Oversized(t *testing.T) {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("destination", "/")
-	// Write a file that exceeds the archive cap but fits under the body limit.
-	// Use MaxZipTotalSizeBytes+1 so the handler's size check fires.
-	part, _ := mw.CreateFormFile("file", "big.zip")
-	big := make([]byte, service.MaxZipTotalSizeBytes+1)
-	part.Write(big)
+	// Supply an uploaded file that exceeds the archive cap.
+	// Keep the exact MaxZipTotalSizeBytes+1 boundary without retaining a second
+	// 600 MiB payload and multipart-buffer copy in the test process.
+	_, _ = mw.CreateFormFile("file", "big.zip")
+	prefix := bytes.Clone(buf.Bytes())
 	mw.Close()
+	suffix := bytes.Clone(buf.Bytes()[len(prefix):])
+	body := io.MultiReader(bytes.NewReader(prefix),
+		io.LimitReader(archiveZeroReader{}, service.MaxZipTotalSizeBytes+1),
+		bytes.NewReader(suffix))
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", &buf)
+	req := httptest.NewRequest(http.MethodPost, "/v1/filesystem/archive/jobs/upload-extract", body)
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	// Note: httptest won't enforce MaxBytesReader the same way real servers do.
-	// The multipart body with large data works in tests.
+	// This test targets the archive-size guard. Parse its full, real-size form
+	// to disk before dispatch rather than retaining a 600 MiB multipart copy
+	// alongside the handler's size-limited read under the race detector. Other
+	// upload tests exercise normal multipart parsing and transport limits.
+	if err := req.ParseMultipartForm(1 << 20); err != nil {
+		t.Fatal(err)
+	}
+	defer req.MultipartForm.RemoveAll()
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for oversized, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "uploaded file exceeds size limit") {
+		t.Errorf("expected archive size rejection, got: %s", rec.Body.String())
 	}
 }
 
@@ -2732,25 +2667,8 @@ func TestHandlerArchiveUploadExtract_StageBlobError(t *testing.T) {
 		t.Errorf("expected status 'received', got %q", ar.Status)
 	}
 
-	// Background goroutine should transition the job to "failed" after staging
-	// failure. Give it a short grace period.
-	deadline := time.Now().Add(5 * time.Second)
-	var job *repository.JobRecord
-	for time.Now().Before(deadline) {
-		job, _ = h.jobRepo.FindJob(context.Background(), ar.JobID)
-		if job != nil && job.Status == domain.JobStatusFailed {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if job == nil || job.Status != domain.JobStatusFailed {
-		if job != nil {
-			t.Errorf("expected job to be failed, got status=%s error=%s", job.Status, job.ErrorText)
-		} else {
-			t.Error("job not found")
-		}
-	}
-	if job != nil && job.ErrorText != "staging failed" {
+	job := waitArchiveJob(t, h.jobRepo, ar.JobID, domain.JobStatusFailed)
+	if job.ErrorText != "staging failed" {
 		t.Errorf("expected error 'staging failed', got %q", job.ErrorText)
 	}
 }

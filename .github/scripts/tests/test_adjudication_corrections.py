@@ -27,7 +27,7 @@ helper = importlib.util.module_from_spec(HELPER_SPEC)
 sys.modules[HELPER_SPEC.name] = helper
 HELPER_SPEC.loader.exec_module(helper)
 
-EXPECTED_TOOLCHAIN = "golang:1.26.6-alpine3.24@sha256:3889b425f035be855a72fb4755265311293b6d414521f0a519d819df32222d83"
+EXPECTED_TOOLCHAIN = "golang:1.26.9-alpine3.24@sha256:3082400e369fa24d5fc60bca20edab3f6d604e0c5a690ec66b295eff4dd87ade"
 
 EXPECTED_PINS = {
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1": "v7.0.1",
@@ -185,7 +185,7 @@ class TestToolchainParity(unittest.TestCase):
 
     def test_gomod_toolchain_parity(self):
         text = GOMOD_PATH.read_text(encoding="utf-8")
-        self.assertIn("go 1.26.6", text)
+        self.assertIn("go 1.26.9", text)
         self.assertNotIn("go 1.26.4", text)
 
     def test_helper_scripts_use_same_toolchain(self):
@@ -204,14 +204,14 @@ class TestXTextFloor(unittest.TestCase):
         assert match is not None
         return tuple(int(part) for part in match.group(1).lstrip("v").split("."))
 
-    def test_x_text_minimum_0_39_0(self):
+    def test_x_text_minimum_0_41_0(self):
         text = GOMOD_PATH.read_text(encoding="utf-8")
-        self.assertIn("golang.org/x/text v0.39.0", text)
-        self.assertGreaterEqual(self._parse_version(text), (0, 39, 0))
+        self.assertIn("golang.org/x/text v0.41.0", text)
+        self.assertGreaterEqual(self._parse_version(text), (0, 41, 0))
 
     def test_go_sum_matches_floor(self):
         text = GOSUM_PATH.read_text(encoding="utf-8")
-        self.assertIn("golang.org/x/text v0.39.0", text)
+        self.assertIn("golang.org/x/text v0.41.0", text)
         self.assertNotIn("golang.org/x/text v0.36.0", text)
 
 

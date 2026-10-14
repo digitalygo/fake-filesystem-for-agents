@@ -193,6 +193,9 @@ func (s *Service) ReadFile(ctx context.Context, p string, from, to int) (Command
 
 // Touch creates an empty file or updates its timestamp.
 func (s *Service) Touch(ctx context.Context, p string) (CommandResult, error) {
+	if err := s.checkLegacy(ctx, false, p); err != nil {
+		return errResult("managed namespace access denied"), nil
+	}
 	normalized, err := path.Validate(p)
 	if err != nil {
 		return errResult("touch: %v", err), nil
@@ -237,6 +240,9 @@ func (s *Service) Touch(ctx context.Context, p string) (CommandResult, error) {
 
 // Rm removes a file or directory.
 func (s *Service) Rm(ctx context.Context, p string, recursive bool) (CommandResult, error) {
+	if err := s.checkLegacy(ctx, true, p); err != nil {
+		return errResult("managed namespace access denied"), nil
+	}
 	normalized, err := path.Validate(p)
 	if err != nil {
 		return errResult("rm: %v", err), nil
@@ -272,6 +278,9 @@ func (s *Service) Rm(ctx context.Context, p string, recursive bool) (CommandResu
 
 // Cp copies a file or directory.
 func (s *Service) Cp(ctx context.Context, src, dst string, recursive, overwrite bool) (CommandResult, error) {
+	if err := s.checkLegacy(ctx, true, src, dst); err != nil {
+		return errResult("managed namespace access denied"), nil
+	}
 	normalizedSrc, err := path.Validate(src)
 	if err != nil {
 		return errResult("cp: invalid source: %v", err), nil
@@ -409,6 +418,9 @@ func (s *Service) Cp(ctx context.Context, src, dst string, recursive, overwrite 
 
 // Mv moves or renames a file or directory.
 func (s *Service) Mv(ctx context.Context, src, dst string, overwrite bool) (CommandResult, error) {
+	if err := s.checkLegacy(ctx, true, src, dst); err != nil {
+		return errResult("managed namespace access denied"), nil
+	}
 	normalizedSrc, err := path.Validate(src)
 	if err != nil {
 		return errResult("mv: invalid source: %v", err), nil
@@ -474,6 +486,9 @@ func (s *Service) Mv(ctx context.Context, src, dst string, overwrite bool) (Comm
 
 // Mkdir creates a directory.
 func (s *Service) Mkdir(ctx context.Context, p string, parents bool) (CommandResult, error) {
+	if err := s.checkLegacy(ctx, false, p); err != nil {
+		return errResult("managed namespace access denied"), nil
+	}
 	normalized, err := path.Validate(p)
 	if err != nil {
 		return errResult("mkdir: %v", err), nil
@@ -670,6 +685,9 @@ func filterImmediateChildren(nodes []*repository.VFSNode, parentPath string) []*
 
 // EditFile edits a file with replace_range or append mode.
 func (s *Service) EditFile(ctx context.Context, p, mode, oldText, newText string) (CommandResult, error) {
+	if err := s.checkLegacy(ctx, false, p); err != nil {
+		return errResult("managed namespace access denied"), nil
+	}
 	normalized, err := path.Validate(p)
 	if err != nil {
 		return errResult("edit_file: %v", err), nil
@@ -782,6 +800,9 @@ func (s *Service) GetFileBinary(ctx context.Context, p string) (*BinaryResult, e
 
 // WriteFile writes content to a file.
 func (s *Service) WriteFile(ctx context.Context, p, contentText, contentBinary string, overwrite bool) (CommandResult, error) {
+	if err := s.checkLegacy(ctx, false, p); err != nil {
+		return errResult("managed namespace access denied"), nil
+	}
 	normalized, err := path.Validate(p)
 	if err != nil {
 		return errResult("write_file: %v", err), nil
@@ -1306,6 +1327,9 @@ type ConvertFileParams struct {
 
 // ConvertFile converts a source file to a target format.
 func (s *Service) ConvertFile(ctx context.Context, params ConvertFileParams) (CommandResult, error) {
+	if err := s.checkLegacy(ctx, false, params.Source, params.Destination, params.TemplatePath); err != nil {
+		return errResult("managed namespace access denied"), nil
+	}
 	conv := s.converterClient()
 	if conv == nil {
 		return errResult("convert_file: converter not configured"), nil
@@ -1497,6 +1521,9 @@ func (s *Service) ConvertFile(ctx context.Context, params ConvertFileParams) (Co
 // persistTextOutputTx stores textual conversion output inside a transaction
 // that revalidates destination state after conversion.
 func (s *Service) persistTextOutputTx(ctx context.Context, p string, data []byte, mime string, overwrite bool, existedBeforeConversion bool) (CommandResult, error) {
+	if err := s.checkLegacy(ctx, false, p); err != nil {
+		return errResult("managed namespace access denied"), nil
+	}
 	if p == "/" {
 		return errResult("convert_file: cannot overwrite root"), nil
 	}
@@ -1591,6 +1618,9 @@ func (s *Service) persistTextOutputTx(ctx context.Context, p string, data []byte
 // then persists the VFS node inside a transaction that revalidates destination
 // state after conversion.
 func (s *Service) persistBinaryOutputTx(ctx context.Context, p string, data []byte, mime string, overwrite bool, existedBeforeConversion bool) (CommandResult, error) {
+	if err := s.checkLegacy(ctx, false, p); err != nil {
+		return errResult("managed namespace access denied"), nil
+	}
 	if p == "/" {
 		return errResult("convert_file: cannot overwrite root"), nil
 	}

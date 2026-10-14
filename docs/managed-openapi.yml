@@ -1,0 +1,908 @@
+openapi: 3.0.3
+info:
+  title: FFS managed Markdown integration
+  version: 1.0.0
+security:
+- ServiceBearer: []
+paths:
+  /v1/managed/{namespace}/{workspace_id}/scope:
+    parameters:
+    - &id001
+      name: namespace
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: ^[A-Za-z0-9_.:-]{1,200}$
+    - &id002
+      name: workspace_id
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: ^[A-Za-z0-9_.:-]{1,200}$
+    post:
+      operationId: managedRegisterScope
+      summary: Register empty scoped wiki root
+      responses:
+        '200':
+          description: Successful result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Scope'
+        '400':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Register'
+  /v1/managed/{namespace}/{workspace_id}/documents:
+    parameters:
+    - *id001
+    - *id002
+    get:
+      operationId: managedReadPath
+      summary: Read exact content by scoped relative path
+      responses:
+        '200':
+          description: Successful result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadResult'
+        '400':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      parameters:
+      - name: path
+        in: query
+        schema: &id003
+          type: string
+        required: true
+      - &id004
+        name: offset
+        in: query
+        schema:
+          type: integer
+          format: int64
+          minimum: 0
+          default: 0
+          description: Byte offset; must start at a complete UTF-8 codepoint.
+      - &id005
+        name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 8388608
+          default: 1048576
+  /v1/managed/{namespace}/{workspace_id}/documents/{handle}:
+    parameters:
+    - *id001
+    - *id002
+    get:
+      operationId: managedReadHandle
+      summary: Read exact content by opaque handle
+      responses:
+        '200':
+          description: Successful result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadResult'
+        '400':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      parameters:
+      - name: handle
+        in: path
+        required: true
+        schema: *id003
+      - *id004
+      - *id005
+  /v1/managed/{namespace}/{workspace_id}/inventory:
+    parameters:
+    - *id001
+    - *id002
+    get:
+      operationId: managedInventory
+      summary: Complete revisioned inventory or literal case-sensitive search
+      responses:
+        '200':
+          description: Successful result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Inventory'
+        '400':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      parameters:
+      - name: kind
+        in: query
+        schema:
+          type: string
+          enum:
+          - raw
+          - artifact
+      - name: query
+        in: query
+        schema:
+          type: string
+          description: Case-sensitive literal substring in path or content.
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 100
+      - name: cursor
+        in: query
+        schema: *id003
+  /v1/managed/{namespace}/{workspace_id}/leases/resource:
+    parameters:
+    - *id001
+    - *id002
+    get:
+      operationId: managedResourceFence
+      summary: Read resource fence before recording a new acquire
+      responses:
+        '200':
+          description: Successful result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResourceState'
+        '400':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      parameters:
+      - name: resource
+        in: query
+        schema: *id003
+        required: true
+  /v1/managed/{namespace}/{workspace_id}/leases/acquire:
+    parameters:
+    - *id001
+    - *id002
+    post:
+      operationId: managedAcquireLease
+      summary: Acquire one-mutation DB-clock lease or persist priority waiter
+      responses:
+        '200':
+          description: Successful result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseResult'
+        '400':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '202':
+          description: Durably queued; retry identical request ID and expected fence
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseResult'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Acquire'
+  /v1/managed/{namespace}/{workspace_id}/leases/renew:
+    parameters:
+    - *id001
+    - *id002
+    post:
+      operationId: managedRenewLease
+      summary: Renew current unexpired grant unless higher-priority work waits
+      responses:
+        '200':
+          description: Successful result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseResult'
+        '400':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeaseChange'
+  /v1/managed/{namespace}/{workspace_id}/leases/release:
+    parameters:
+    - *id001
+    - *id002
+    post:
+      operationId: managedReleaseLease
+      summary: Release grant; idempotent after successful mutation auto-release
+      responses:
+        '200':
+          description: Successful result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Released'
+        '400':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeaseChange'
+  /v1/managed/{namespace}/{workspace_id}/mutations:
+    parameters:
+    - *id001
+    - *id002
+    post:
+      operationId: managedMutate
+      summary: Idempotent create, CAS update, move or delete
+      responses:
+        '200':
+          description: Successful result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Receipt'
+        '400':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Mutation'
+  /v1/managed/{namespace}/{workspace_id}/mutations/{mutation_id}:
+    parameters:
+    - *id001
+    - *id002
+    get:
+      operationId: managedMutationStatus
+      summary: Recover exact committed mutation receipt
+      responses:
+        '200':
+          description: Successful result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Receipt'
+        '400':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Typed error; no partial mutation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      parameters:
+      - name: mutation_id
+        in: path
+        required: true
+        schema: *id003
+components:
+  securitySchemes:
+    ServiceBearer:
+      type: http
+      scheme: bearer
+  parameters: {}
+  schemas:
+    Document:
+      type: object
+      additionalProperties: false
+      properties:
+        handle: *id003
+        path: *id003
+        kind: &id006
+          type: string
+          enum:
+          - raw
+          - artifact
+        revision: &id007
+          type: integer
+          format: int64
+          minimum: 1
+        checksum: &id008
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        total_bytes: &id009
+          type: integer
+          format: int64
+          minimum: 0
+      required:
+      - handle
+      - path
+      - kind
+      - revision
+      - checksum
+      - total_bytes
+    ReadResult:
+      type: object
+      additionalProperties: false
+      properties:
+        handle: *id003
+        path: *id003
+        kind: *id006
+        revision: *id007
+        checksum: *id008
+        total_bytes: *id009
+        content: *id003
+        offset: *id009
+        next_offset:
+          type: integer
+          format: int64
+          minimum: 0
+          nullable: true
+        is_complete:
+          type: boolean
+      required:
+      - handle
+      - path
+      - kind
+      - revision
+      - checksum
+      - total_bytes
+      - content
+      - offset
+      - next_offset
+      - is_complete
+    Scope:
+      type: object
+      additionalProperties: false
+      properties:
+        namespace: *id003
+        workspace_id: *id003
+        root_path: *id003
+        inventory_revision: *id007
+      required:
+      - namespace
+      - workspace_id
+      - root_path
+      - inventory_revision
+    Register:
+      type: object
+      additionalProperties: false
+      properties:
+        root_path:
+          type: string
+          description: Optional. Must equal server-derived /workspaces/{workspace_id}/wiki.
+      required: []
+    ResourceState:
+      type: object
+      additionalProperties: false
+      properties:
+        resource: *id003
+        fence: *id009
+      required:
+      - resource
+      - fence
+    Grant:
+      type: object
+      additionalProperties: false
+      properties:
+        lease_request_id: *id003
+        resource: *id003
+        holder: *id003
+        operation_id: *id003
+        fence: *id007
+        expires_at:
+          type: string
+          format: date-time
+      required:
+      - lease_request_id
+      - resource
+      - holder
+      - operation_id
+      - fence
+      - expires_at
+    Acquire:
+      type: object
+      additionalProperties: false
+      properties:
+        lease_request_id: *id003
+        expected_fence: *id009
+        resource:
+          type: string
+          description: path:<relative path> for absent create target; handle:<opaque
+            handle> for existing document.
+        holder: *id003
+        operation_id: *id003
+        priority:
+          type: string
+          enum:
+          - retrieval
+          - outbox
+          - lifecycle
+        ttl_seconds:
+          type: integer
+          minimum: 1
+          maximum: 300
+          default: 30
+      required:
+      - lease_request_id
+      - expected_fence
+      - resource
+      - holder
+      - operation_id
+      - priority
+    LeaseChange:
+      type: object
+      additionalProperties: false
+      properties:
+        grant:
+          $ref: '#/components/schemas/Grant'
+        ttl_seconds:
+          type: integer
+          minimum: 1
+          maximum: 300
+          default: 30
+      required:
+      - grant
+    LeaseResult:
+      type: object
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum:
+          - queued
+          - granted
+        grant:
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/Grant'
+      required:
+      - status
+      - grant
+    Mutation:
+      type: object
+      additionalProperties: false
+      properties:
+        mutation_id: *id003
+        operation:
+          type: string
+          enum:
+          - create
+          - update
+          - move
+          - delete
+        kind:
+          type: string
+          enum:
+          - raw
+          - artifact
+        path: *id003
+        handle: *id003
+        expected_revision: *id007
+        content: *id003
+        grant:
+          $ref: '#/components/schemas/Grant'
+      required:
+      - mutation_id
+      - operation
+      - grant
+      description: Create requires kind/path/content and absent target. Update requires
+        handle/expected_revision/content; move requires handle/expected_revision/path;
+        delete requires handle/expected_revision. RAW updates are forbidden. Each
+        successful mutation consumes the grant. Receipt replay is safe without a current
+        lease.
+    Receipt:
+      type: object
+      additionalProperties: false
+      properties:
+        mutation_id: *id003
+        status:
+          type: string
+          enum:
+          - applied
+        handle: *id003
+        path: *id003
+        kind: *id006
+        revision: *id007
+        checksum: *id008
+        deleted:
+          type: boolean
+      required:
+      - mutation_id
+      - status
+      - handle
+      - path
+      - kind
+      - revision
+      - checksum
+      - deleted
+    Inventory:
+      type: object
+      additionalProperties: false
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/Document'
+        inventory_revision: *id007
+        examined_count: *id009
+        total_count: *id009
+        is_complete:
+          type: boolean
+        next_cursor:
+          type: string
+          nullable: true
+      required:
+      - entries
+      - inventory_revision
+      - examined_count
+      - total_count
+      - is_complete
+      - next_cursor
+    Released:
+      type: object
+      additionalProperties: false
+      properties:
+        released:
+          type: boolean
+          enum:
+          - true
+      required:
+      - released
+    Error:
+      type: object
+      additionalProperties: false
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          properties:
+            code:
+              type: string
+              enum:
+              - invalid_request
+              - not_found
+              - revision_conflict
+              - already_exists
+              - immutable
+              - forbidden_scope
+              - lease_lost
+              - idempotency_conflict
+              - transient_failure
+            message: *id003
+          required:
+          - code
+          - message
+      required:
+      - error

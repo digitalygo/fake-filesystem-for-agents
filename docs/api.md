@@ -972,3 +972,49 @@ Responses:
 | Document conversion output | 100 MiB |
 | Media conversion output | 500 MiB |
 | Text extraction output | 50 MiB |
+
+
+## Managed Markdown integration V1
+
+The existing `vfs_nodes.content_text` remains the sole Markdown authority. New
+service-to-service routes at `/v1/managed/{namespace}/{workspace_id}` provide
+opaque handles, monotone revisions, exact UTF-8 reads, complete paginated search,
+transactional compare-and-swap, persistent mutation receipts and database-clock
+leases with fencing and priority. See [the managed contract](managed-api.md)
+and [machine-readable OpenAPI](managed-openapi.yml).
+
+This surface requires an infrastructure-provisioned Bearer service credential.
+Set `FFS_MANAGED_CREDENTIALS` to a JSON array of principals containing a lowercase
+`token_sha256` (hash of an existing provisioned credential), `namespace`,
+`workspaces` (explicit identifiers or an intentionally trusted `*`), and
+`capabilities` (`read`, `artifact_write`, `lifecycle`, `outbox`). Empty configuration
+keeps managed routes inaccessible. Invalid configuration fails startup. No token
+is generated or stored by this feature. Terminate TLS on trusted infrastructure,
+keep FFS private, and do not place credentials/grants in prompts or public APIs.
+
+Registration derives `/workspaces/{workspace_id}/wiki`; it refuses overlapping
+scopes or existing legacy files. Registered roots disappear from legacy reads,
+listings, searches and binary downloads. Legacy mutation guards and a PostgreSQL
+trigger protect direct, recursive, conversion and archive writes. Existing
+non-managed consumers keep their shell contracts. Current RAW visibility remains
+an Envai domain gate; a scoped FFS handle is not itself permission to serve a RAW.
+
+Rollout: deploy migration 00004 and authenticated API first, configure existing
+service credentials through approved infrastructure, verify API contract, then
+register empty/new wiki scopes and switch clients. Inventory existing wiki data
+first; do not invent S3 originals or silently import freeform Markdown as RAW.
+An explicit legacy migration remains separate. Reverting the managed schema is
+blocked while registered scopes exist so rollback cannot reopen protected RAW.
+
+The structured request envelope permits up to 6,001,048,576 transport bytes to
+cover worst-case JSON escaping of a 1 GB text upload. No successful read/write
+silently truncates. PostgreSQL's field-size/storage constraints can still reject
+an oversized conversion; callers must preserve the original and report failure.
+Read responses default to 1 MiB and support chunks up to 8 MiB. Deployments must
+size proxy limits, timeouts and memory for their intended document sizes.
+
+Validation: run `FFS_TEST_DSN=postgres://... go test -race ./internal/vfs/managed`
+against a disposable PostgreSQL database. Tests create isolated schemas and use
+real locks, concurrent writers, fault injection, receipt recovery and legacy
+bypass attempts. `make test` includes these tests in its real-service feature
+phase and merges coverage under the unchanged 90% repository gate.
