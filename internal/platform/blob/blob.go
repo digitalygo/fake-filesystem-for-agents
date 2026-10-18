@@ -9,7 +9,19 @@ import (
 )
 
 var (
-	ErrNotFound        = errors.New("blob: object not found")
+	// ErrNotFound reports a missing blob object or bucket.
+	ErrNotFound = errors.New("blob: object not found")
+	// ErrAccessDenied reports an S3 request rejected with HTTP 401 or 403.
+	// It does not assert an IAM policy as the root cause.
+	ErrAccessDenied = errors.New("blob: access denied")
+	// ErrUnavailable reports a retryable storage failure: a 5xx response,
+	// throttling, or a transport failure.
+	ErrUnavailable = errors.New("blob: storage unavailable")
+	// ErrProbeCleanup marks a readiness probe whose write succeeded but whose
+	// cleanup failed. It is combined with a safe cause such as ErrAccessDenied,
+	// ErrUnavailable, ErrNotFound, or a context cancellation error.
+	ErrProbeCleanup = errors.New("blob: probe cleanup failed")
+
 	ErrInvalidArgument = errors.New("blob: invalid argument")
 )
 

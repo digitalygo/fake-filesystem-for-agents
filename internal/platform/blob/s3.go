@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -18,6 +19,8 @@ import (
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/s3prefix"
 )
 
@@ -25,6 +28,9 @@ const (
 	tempPrefix  = "tmp/"
 	probePrefix = "ping/"
 	hexHashLen  = 64
+
+	pingStageWrite   = "ping write"
+	pingStageCleanup = "ping cleanup"
 )
 
 type s3Store struct {
@@ -310,11 +316,17 @@ func (s *s3Store) Delete(ctx context.Context, key string) error {
 // Ping verifies prefix-level write and delete permissions using object-level
 // operations only, so credentials scoped to objects under the configured
 // prefix need no bucket-level permissions. It writes a unique zero-byte probe
-// object under the configured prefix and always attempts cleanup after a
-// successful write, so no probe object persists by design. A missing bucket is
-// still detected through the write's 404 response. Errors stay sanitized: no
-// bucket, prefix, key, or credential details are ever included.
+// object under the configured prefix and attempts cleanup with the same
+// context. Cleanup is best effort within the caller's total budget: if the
+// context expires after the write, the probe object may remain. Ping never
+// extends its budget with a background context. A missing bucket is still
+// detected through the write's 404 response. Errors stay sanitized: no bucket,
+// prefix, key, credential, request ID, or transport text is ever included.
 func (s *s3Store) Ping(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	probeID, err := randomHex(16)
 	if err != nil {
 		return s3Err("ping")
@@ -328,22 +340,143 @@ func (s *s3Store) Ping(ctx context.Context) error {
 		Key:           aws.String(probeKey),
 		Body:          bytes.NewReader(nil),
 		ContentLength: aws.Int64(0),
+	}, func(o *s3.Options) {
+		// A readiness probe reports the observed failure promptly; the SDK's
+		// normal retry behavior remains in place for data operations.
+		o.RetryMaxAttempts = 1
 	})
 	if err != nil {
-		if isS3NotFound(err) {
-			return fmt.Errorf("%w: bucket not found", ErrNotFound)
-		}
-		return s3Err("ping")
+		return classifyPingError(ctx, pingStageWrite, err)
 	}
 
-	// Write succeeded; always attempt cleanup so no probe object persists.
-	if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+	// Write succeeded; always attempt cleanup so a probe object does not
+	// persist when the caller's context still has budget.
+	_, err = s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
 		Bucket: aws.String(s.bucket),
 		Key:    aws.String(probeKey),
-	}); err != nil {
-		return s3Err("ping cleanup")
+	}, func(o *s3.Options) {
+		o.RetryMaxAttempts = 1
+	})
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrProbeCleanup, classifyPingError(ctx, pingStageCleanup, err))
 	}
 	return nil
+}
+
+// pingResponseStatus extracts an HTTP status from a response error without
+// inspecting or retaining the wrapped service error text.
+func pingResponseStatus(err error) (int, bool) {
+	var responseErr *awshttp.ResponseError
+	if errors.As(err, &responseErr) {
+		return responseErr.HTTPStatusCode(), true
+	}
+	var smithyResponseErr *smithyhttp.ResponseError
+	if errors.As(err, &smithyResponseErr) {
+		return smithyResponseErr.HTTPStatusCode(), true
+	}
+	return 0, false
+}
+
+// pingContextCause preserves wrapped context causes. Response errors are
+// classified before this check so a real S3 answer is not relabeled as a
+// timeout merely because the parent context expired after the response.
+func pingContextCause(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	var canceled interface{ CanceledError() bool }
+	if errors.As(err, &canceled) && canceled.CanceledError() {
+		return context.Canceled
+	}
+	return nil
+}
+
+// isPingThrottle recognizes service-side throttling and request timeout codes,
+// including responses that carry them with a non-429 status.
+func isPingThrottle(err error) bool {
+	var apiErr smithy.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.ErrorCode() {
+	case "Throttling", "ThrottlingException", "ThrottledException",
+		"RequestThrottledException", "TooManyRequestsException",
+		"ProvisionedThroughputExceededException", "TransactionInProgressException",
+		"RequestLimitExceeded", "BandwidthLimitExceeded", "LimitExceededException",
+		"RequestThrottled", "SlowDown", "PriorRequestNotComplete",
+		"EC2ThrottledException", "RequestTimeout", "RequestTimeoutException":
+		return true
+	default:
+		return false
+	}
+}
+
+// isPingNetworkTimeout recognizes a genuine network timeout. Standard context
+// causes are classified before this helper, so it only reports timeouts from
+// the transport or network stack that do not carry a context cause.
+func isPingNetworkTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// isPingTransportFailure recognizes connection and timeout failures produced by
+// the HTTP transport or the SDK's request sender.
+func isPingTransportFailure(err error) bool {
+	var sendErr *smithyhttp.RequestSendError
+	if errors.As(err, &sendErr) {
+		return true
+	}
+	var connectionErr interface{ ConnectionError() bool }
+	if errors.As(err, &connectionErr) && connectionErr.ConnectionError() {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
+// classifyPingError maps an S3 call failure to a safe sentinel-based error.
+// It never wraps the original AWS or network error, whose text may contain
+// signed URLs, credentials, object keys, content, or request identifiers.
+func classifyPingError(ctx context.Context, stage string, err error) error {
+	if status, ok := pingResponseStatus(err); ok && status != 0 {
+		switch {
+		case status == http.StatusNotFound:
+			return fmt.Errorf("%w: %s: bucket not found", ErrNotFound, stage)
+		case status == http.StatusUnauthorized || status == http.StatusForbidden:
+			return fmt.Errorf("%w: %s", ErrAccessDenied, stage)
+		case status == http.StatusRequestTimeout ||
+			status == http.StatusTooManyRequests ||
+			(status >= 500 && status <= 599) || isPingThrottle(err):
+			return fmt.Errorf("%w: %s", ErrUnavailable, stage)
+		default:
+			return fmt.Errorf("blob: s3 %s: operation failed", stage)
+		}
+	}
+
+	if cause := pingContextCause(err); cause != nil {
+		return fmt.Errorf("blob: s3 %s: %w", stage, cause)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("blob: s3 %s: %w", stage, ctxErr)
+	}
+	if isPingNetworkTimeout(err) {
+		// An internal transport deadline is a timeout even when the shared
+		// context is still live. Wrap only the standard sentinel so readiness
+		// reports a timeout, never the raw network error with its transport
+		// details.
+		return fmt.Errorf("blob: s3 %s: %w", stage, context.DeadlineExceeded)
+	}
+	if isPingTransportFailure(err) || isPingThrottle(err) {
+		return fmt.Errorf("%w: %s", ErrUnavailable, stage)
+	}
+	return fmt.Errorf("blob: s3 %s: operation failed", stage)
 }
 
 func (s *s3Store) Put(ctx context.Context, data io.Reader, size int64) (string, error) {

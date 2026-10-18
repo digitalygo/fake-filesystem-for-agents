@@ -30,6 +30,41 @@ func TestRun_ConfigValidationError(t *testing.T) {
 	}
 }
 
+func TestRun_InvalidReadinessTimeoutFailsBeforeConnections(t *testing.T) {
+	origDB := dbConnectFn
+	origBlob := blobStoreFn
+	defer func() {
+		dbConnectFn = origDB
+		blobStoreFn = origBlob
+	}()
+
+	dbCalled := false
+	blobCalled := false
+	dbConnectFn = func(context.Context, string) (*db.Pool, error) {
+		dbCalled = true
+		return &db.Pool{}, nil
+	}
+	blobStoreFn = func(context.Context, blob.S3Config) (blob.Store, error) {
+		blobCalled = true
+		return &stubStore{}, nil
+	}
+
+	saved := saveRunEnv()
+	defer restoreRunEnv(saved)
+	os.Setenv("READINESS_TIMEOUT", "0s")
+
+	rc := run()
+	if rc != 1 {
+		t.Errorf("expected exit code 1 for invalid readiness timeout, got %d", rc)
+	}
+	if dbCalled {
+		t.Error("database connection started before config validation")
+	}
+	if blobCalled {
+		t.Error("blob store init started before config validation")
+	}
+}
+
 func TestRun_DBConnectError(t *testing.T) {
 	origDB := dbConnectFn
 	defer func() { dbConnectFn = origDB }()
@@ -225,7 +260,8 @@ func (s *stubStore) Get(_ context.Context, _ string) (io.ReadCloser, error)     
 
 func saveRunEnv() map[string]string {
 	vars := []string{"HTTP_PORT", "POSTGRES_DSN", "S3_ENDPOINT", "S3_ACCESS_KEY_ID",
-		"S3_SECRET_ACCESS_KEY", "S3_BUCKET", "S3_KEY_PREFIX", "S3_REGION", "ARCHIVE_JOBS_ENABLED"}
+		"S3_SECRET_ACCESS_KEY", "S3_BUCKET", "S3_KEY_PREFIX", "S3_REGION", "ARCHIVE_JOBS_ENABLED",
+		"READINESS_TIMEOUT"}
 	saved := make(map[string]string)
 	for _, k := range vars {
 		saved[k] = os.Getenv(k)
@@ -238,6 +274,7 @@ func saveRunEnv() map[string]string {
 	os.Setenv("S3_BUCKET", "b")
 	os.Setenv("S3_KEY_PREFIX", "vfs/local")
 	os.Setenv("S3_REGION", "us-east-1")
+	os.Setenv("READINESS_TIMEOUT", "15s")
 	return saved
 }
 

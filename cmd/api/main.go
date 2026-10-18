@@ -109,12 +109,13 @@ func run() int {
 
 	mux := http.NewServeMux()
 	h := &handler{
-		svc:            svc,
-		repo:           repo,
-		blob:           store,
-		converter:      convClient,
-		archiveEnabled: cfg.ArchiveJobsEnabled,
-		jobRepo:        jobRepo,
+		svc:              svc,
+		repo:             repo,
+		blob:             store,
+		converter:        convClient,
+		archiveEnabled:   cfg.ArchiveJobsEnabled,
+		jobRepo:          jobRepo,
+		readinessTimeout: cfg.EffectiveReadinessTimeout(),
 	}
 
 	mux.Handle("/v1/managed/", managed.NewHandler(managed.NewStore(pool), principals))
@@ -174,12 +175,13 @@ func run() int {
 // ── handler ────────────────────────────────────────────────────────────────
 
 type handler struct {
-	svc            *service.Service
-	repo           repository.Repository
-	blob           blob.Store
-	converter      converter.Converter
-	archiveEnabled bool
-	jobRepo        repository.JobRepository
+	svc              *service.Service
+	repo             repository.Repository
+	blob             blob.Store
+	converter        converter.Converter
+	archiveEnabled   bool
+	jobRepo          repository.JobRepository
+	readinessTimeout time.Duration
 }
 
 // ── operational endpoints ──────────────────────────────────────────────────
@@ -188,42 +190,6 @@ func (h *handler) healthz(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprint(w, `{"status":"ok"}`)
-}
-
-func (h *handler) readyz(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
-
-	errs := make([]string, 0, 3)
-
-	if err := h.repo.Ping(ctx); err != nil {
-		errs = append(errs, "postgres unreachable")
-	}
-	// ltree is available if postgres is reachable and migrations ran (root exists).
-	if root, err := h.repo.Root(ctx); err != nil || root == nil {
-		errs = append(errs, "ltree persistence not ready")
-	}
-	if err := h.blob.Ping(ctx); err != nil {
-		errs = append(errs, "blob storage unreachable")
-	}
-	if h.converter != nil {
-		if err := h.converter.Ping(ctx); err != nil {
-			errs = append(errs, "converter unreachable")
-		}
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	if len(errs) == 0 {
-		w.WriteHeader(http.StatusOK)
-		fmt.Fprint(w, `{"status":"ready"}`)
-	} else {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		resp := map[string]any{
-			"status": "not ready",
-			"errors": errs,
-		}
-		json.NewEncoder(w).Encode(resp)
-	}
 }
 
 // ── command dispatch ───────────────────────────────────────────────────────

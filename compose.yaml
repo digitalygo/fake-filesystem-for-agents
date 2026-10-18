@@ -220,6 +220,9 @@ services:
       S3_REGION: us-east-1
       S3_USE_PATH_STYLE: "true"
       CONVERTER_URL: http://converter:8080
+      # Total readiness budget for dependency probes. Keep below the
+      # healthcheck timeout so /readyz responds before Compose gives up.
+      READINESS_TIMEOUT: 15s
       # Hashes/scopes of infrastructure-provisioned service credentials. Empty disables managed access.
       FFS_MANAGED_CREDENTIALS: ${FFS_MANAGED_CREDENTIALS:-}
       # ARCHIVE_JOBS_ENABLED controls the async archive job subsystem.
@@ -242,7 +245,7 @@ services:
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://localhost:8080/readyz | grep -qF '\"status\":\"ready\"' || exit 1"]
       interval: 10s
-      timeout: 5s
+      timeout: 20s
       retries: 5
       start_period: 5s
     deploy:

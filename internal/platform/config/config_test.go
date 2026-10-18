@@ -211,8 +211,9 @@ func TestFromEnv_ThenValidate_Passes(t *testing.T) {
 	os.Setenv("S3_BUCKET", "b")
 	os.Setenv("S3_KEY_PREFIX", "vfs/local")
 	os.Setenv("S3_REGION", "r")
+	os.Setenv("READINESS_TIMEOUT", "15s")
 	defer func() {
-		for _, k := range []string{"HTTP_PORT", "POSTGRES_DSN", "S3_ENDPOINT", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_BUCKET", "S3_KEY_PREFIX", "S3_REGION"} {
+		for _, k := range []string{"HTTP_PORT", "POSTGRES_DSN", "S3_ENDPOINT", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_BUCKET", "S3_KEY_PREFIX", "S3_REGION", "READINESS_TIMEOUT"} {
 			os.Unsetenv(k)
 		}
 	}()
@@ -233,6 +234,7 @@ func populatedConfig() *config.Config {
 	c.S3Bucket = "bucket"
 	c.S3KeyPrefix = "vfs/alpha"
 	c.S3Region = "us-east-1"
+	c.ReadinessTimeout = config.DefaultReadinessTimeout
 	return c
 }
 
