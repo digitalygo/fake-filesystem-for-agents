@@ -8,12 +8,12 @@ Machine-readable contract: [docs/openapi.yml](openapi.yml).
 
 The API exposes two operational endpoints and one command-routing endpoint plus a dedicated binary download endpoint:
 
-- `GET /healthz` — liveness
-- `GET /readyz` — readiness (checks postgres, ltree persistence, and blob storage)
-- `POST /v1/filesystem/commands/{command}` — all filesystem operations
-- `GET /v1/filesystem/binary?path=<path>` — binary file download
-- `POST /v1/filesystem/archive/jobs/upload-extract` — upload and extract a zip archive (disabled by default)
-- `GET /v1/filesystem/archive/jobs/{job_id}` — poll an async archive job (disabled by default)
+- `GET /healthz`: liveness
+- `GET /readyz`: readiness (checks PostgreSQL, ltree persistence, S3 blob storage, and the optional converter sidecar when configured)
+- `POST /v1/filesystem/commands/{command}`: all filesystem operations
+- `GET /v1/filesystem/binary?path=<path>`: binary file download
+- `POST /v1/filesystem/archive/jobs/upload-extract`: upload and extract a zip archive (disabled by default)
+- `GET /v1/filesystem/archive/jobs/{job_id}`: poll an async archive job (disabled by default)
 
 ### Request format
 
@@ -66,21 +66,41 @@ curl http://localhost:8080/healthz
 
 ### `GET /readyz`
 
-Readiness check. Verifies connectivity to postgres, ltree persistence, and blob storage.
+Readiness check. Runs dependency probes concurrently under one shared timeout derived from the request context and `READINESS_TIMEOUT` (defaults to `15s` when absent or empty; when non-empty, it must be a strictly positive Go duration or startup fails with `invalid config: READINESS_TIMEOUT: must be a positive Go duration`).
 
 ```bash
 curl http://localhost:8080/readyz
 # {"status":"ready"}
 ```
 
-On failure, returns 503 with error details:
+Probe execution rules:
+
+- PostgreSQL (`Ping` then `Root`), S3 blob storage (`Ping`), and the optional converter sidecar (`Ping`, only when `CONVERTER_URL` is configured) run concurrently.
+- A failure in one dependency check does not cancel sibling checks.
+- The ltree `Root` query runs only after PostgreSQL `Ping` succeeds and only while the shared context still has remaining budget. If `Ping` fails or the context is already exhausted, `Root` is skipped.
+- The S3 `Ping` probe checks object-level write and delete operations under `<S3_KEY_PREFIX>` by writing and deleting a zero-byte, non-addressable object at `<S3_KEY_PREFIX>/ping/<random-hex>` with a single SDK attempt (`RetryMaxAttempts = 1`) per `PutObject` and `DeleteObject` call, without bucket-level S3 requests. Cleanup runs best effort within the same shared budget (never `context.Background()`), so a temporary probe object may remain under `<S3_KEY_PREFIX>/ping/` if the deadline expires after the write succeeds.
+
+On failure, `/readyz` returns HTTP `503` with the unchanged envelope (`status` and `errors`) and fixed, sanitized diagnostic strings. Raw SDK, SQL, transport, bucket, prefix, key, or credential details are never echoed:
 
 ```json
 {
   "status": "not ready",
-  "errors": ["postgres unreachable", "blob storage unreachable"]
+  "errors": ["postgres unreachable", "blob storage access denied"]
 }
 ```
+
+| Diagnostic string | Condition |
+|-------------------|-----------|
+| `postgres unreachable` | Database `Ping` failed before context expiry. |
+| `ltree persistence not ready` | Database `Ping` succeeded, but `Root` failed before context expiry or returned `nil`. |
+| `blob storage access denied` | S3 probe `PutObject` or `DeleteObject` returned HTTP `401` or `403`. |
+| `blob storage unreachable` | S3 probe failed with `ErrUnavailable` (HTTP `408`, `429`, `5xx`, service throttling, or non-timeout transport error), `ErrNotFound` (such as HTTP `404` for a missing bucket, kept generic), or another non-context error. |
+| `blob storage probe cleanup failed` | S3 probe `PutObject` succeeded, but `DeleteObject` failed and that result was collected before the response was written. Emitted alongside the classified cause (`blob storage access denied` or `blob storage unreachable`) or the shared timeout/cancellation marker when observed before response emission; if the shared readiness deadline expires before `DeleteObject` returns, `/readyz` may return the aggregate timeout or cancellation marker without this cleanup-specific marker. |
+| `converter unreachable` | Configured converter sidecar `Ping` failed before context expiry. |
+| `readiness check timed out` | The shared readiness deadline expired, or a dependency check or network operation timed out. Genuine failures observed before the deadline are preserved, and checks that ran out of budget are not falsely reported as unreachable dependencies. |
+| `readiness check canceled` | The request context was canceled before all checks completed. |
+
+See [docs/readiness-release.md](readiness-release.md) for healthcheck timeout alignment and release verification steps.
 
 ---
 

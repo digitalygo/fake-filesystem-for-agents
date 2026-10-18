@@ -1,0 +1,38 @@
+# Test-only Compose overlay for the coverage harness.
+#
+# Used by tests/feature/run.sh together with compose.yaml. It swaps the
+# production build targets for coverage-instrumented binaries and binds a
+# persistent host GOCOVERDIR into each service. It does not change
+# healthchecks, users, capabilities, read-only settings, S3 configuration, or
+# any other runtime control.
+services:
+  api:
+    build:
+      context: .
+      dockerfile: tests/feature/coverage.Dockerfile
+      target: coverage-api
+    environment:
+      GOCOVERDIR: /coverage
+    volumes:
+      - ${COVERAGE_GOVERDIR:?COVERAGE_GOVERDIR must point to the coverage counter directory}/api:/coverage
+
+  converter:
+    build:
+      context: .
+      dockerfile: tests/feature/coverage.Dockerfile
+      target: coverage-converter
+    environment:
+      COVERAGE_FLUSH_ON_TERM: "1"
+      GOCOVERDIR: /coverage
+    volumes:
+      - ${COVERAGE_GOVERDIR:?COVERAGE_GOVERDIR must point to the coverage counter directory}/converter:/coverage
+
+  migrate:
+    build:
+      context: .
+      dockerfile: tests/feature/coverage.Dockerfile
+      target: coverage-migrate
+    environment:
+      GOCOVERDIR: /coverage
+    volumes:
+      - ${COVERAGE_GOVERDIR:?COVERAGE_GOVERDIR must point to the coverage counter directory}/migrate:/coverage

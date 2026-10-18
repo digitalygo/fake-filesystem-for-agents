@@ -76,6 +76,8 @@ make lint        # go vet in Docker
 make fmt         # go fmt in Docker
 ```
 
+`make test` (`./scripts/coverage/run.sh`) runs unit tests, builds coverage-instrumented `api`, `migrate`, and `converter` images via the test-only `tests/feature/compose.coverage.yaml` and `tests/feature/coverage.Dockerfile` overlay, collects `GOCOVERDIR` binary counters alongside the Go feature and managed-database suite, and enforces the `>= 90.0%` merged repository-wide coverage gate in `coverage/cover.out`. Run `make test` and `make smoke` only in a disposable container environment where `vfs-*` containers and `postgres_data` / `seaweedfs_data` volumes can be torn down (`tests/feature/run.sh` runs `compose down --volumes` on startup and exit). Setting `COVERAGE_ONLY=1 ./scripts/coverage/run.sh` runs unit-only diagnostics and does not evaluate the repository coverage gate.
+
 See `compose.override.yaml.example` if you need to expose postgres or blob-storage ports on the host.
 
 ### Configuration
@@ -93,9 +95,12 @@ Required environment variables (injected by `compose.yaml` in local setups):
 | `S3_REGION` | S3 region |
 | `S3_USE_PATH_STYLE` | Use path-style S3 addressing (`true` or `false`) |
 | `CONVERTER_URL` | Optional converter sidecar URL |
+| `READINESS_TIMEOUT` | Optional total readiness budget as a positive Go duration (default when absent or empty: `15s`) |
 | `ARCHIVE_JOBS_ENABLED` | Enable archive job routes (`true` or `false`) |
 
-`S3_KEY_PREFIX` scopes every blob object under one physical namespace. The API, the database, and all callers work exclusively with logical keys (`tmp/<sha256>/<random>` temp tokens and bare 64-character hex committed keys); the prefix is applied only inside the storage adapter immediately before each S3 operation. The value is validated at startup and must be 1 to 128 characters of slash-separated segments, where each segment starts with a lowercase alphanumeric and contains only lowercase alphanumerics or hyphens (for example `vfs/alpha` or the local `vfs/local`). Leading, trailing, or repeated slashes, dots, uppercase letters, whitespace, and percent encoding are rejected without normalization. Startup fails when the variable is absent or invalid, and readiness additionally verifies write and delete permission under the prefix with a transient zero-byte probe object that is always cleaned up.
+`S3_KEY_PREFIX` scopes every blob object under one physical namespace. The API, the database, and all callers work exclusively with logical keys (`tmp/<sha256>/<random>` temp tokens and bare 64-character hex committed keys); the prefix is applied only inside the storage adapter immediately before each S3 operation. The value is validated at startup and must be 1 to 128 characters of slash-separated segments, where each segment starts with a lowercase alphanumeric and contains only lowercase alphanumerics or hyphens (for example `vfs/alpha` or the local `vfs/local`). Leading, trailing, or repeated slashes, dots, uppercase letters, whitespace, and percent encoding are rejected without normalization. Startup fails when the variable is absent or invalid. During `GET /readyz`, the S3 probe checks object-level write and delete operations under the prefix using single-attempt `PutObject` and `DeleteObject` calls on a zero-byte, non-addressable key (`<S3_KEY_PREFIX>/ping/<random-hex>`), without bucket-level S3 calls. Probe cleanup is best effort within the shared readiness budget, and a temporary zero-byte object may remain under `<S3_KEY_PREFIX>/ping/` if the deadline expires after the write succeeds.
+
+`READINESS_TIMEOUT` bounds the entire `GET /readyz` check across PostgreSQL (`Ping` then `Root`), S3 blob storage, and the optional converter sidecar when `CONVERTER_URL` is configured. When absent or empty, it defaults to `15s`; when set, it must be a strictly positive Go duration (`time.ParseDuration`), and malformed, zero, negative, or overflowing values fail startup with a sanitized configuration error. Local `compose.yaml` and the sibling `swarm/stacks/envai-aaas-alpha/docker-compose.yml` stack set the API container healthcheck timeout to `20s` (above the `15s` readiness budget) while keeping converter healthchecks unchanged. See [docs/api.md](docs/api.md) for the `/readyz` response contract and [docs/readiness-release.md](docs/readiness-release.md) for verification and release rollout procedures.
 
 ## Converter sidecar (internal)
 
