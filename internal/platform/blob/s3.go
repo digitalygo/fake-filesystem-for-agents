@@ -253,14 +253,8 @@ func (s *s3Store) CommitTemp(ctx context.Context, tempToken string) (string, err
 		Key:    aws.String(srcKey),
 	})
 	if delErr != nil {
-		_, rbErr := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
-			Bucket: aws.String(s.bucket),
-			Key:    aws.String(dstKey),
-		})
-		if rbErr != nil {
-			return "", fmt.Errorf("blob: s3 commit temp: cleanup failed")
-		}
-		return "", fmt.Errorf("blob: s3 commit temp: rolled back")
+		// The destination is content-addressed and may already back committed files.
+		return "", fmt.Errorf("blob: s3 commit temp: cleanup failed")
 	}
 
 	// Logical committed key: bare 64 lowercase hex, no namespace prefix.

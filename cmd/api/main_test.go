@@ -25,6 +25,7 @@ import (
 type hRepo struct {
 	nodes   map[string]*repository.VFSNode
 	blobs   map[string]*repository.BlobRecord
+	seq     int
 	pingErr error
 	rootErr error
 	rootOK  bool
@@ -38,7 +39,9 @@ func (r *hRepo) Create(_ context.Context, node *repository.VFSNode) error {
 		return fmt.Errorf("duplicate key")
 	}
 	cp := *node
-	cp.ID = "id-" + node.AbsolutePath
+	r.seq++
+	cp.ID = "id-" + node.AbsolutePath + "-" + fmt.Sprint(r.seq)
+	node.ID = cp.ID
 	r.nodes[node.AbsolutePath] = &cp
 	return nil
 }
@@ -58,6 +61,38 @@ func (r *hRepo) FindByPath(_ context.Context, p string) (*repository.VFSNode, er
 func (r *hRepo) Update(_ context.Context, node *repository.VFSNode) error {
 	r.nodes[node.AbsolutePath] = node
 	return nil
+}
+
+func (r *hRepo) UpdateFileAtPath(_ context.Context, node *repository.VFSNode, expectedPath string) error {
+	current, ok := r.nodes[expectedPath]
+	if !ok || current.Kind != domain.KindFile {
+		return repository.ErrPathChanged
+	}
+	if current.ID == "" {
+		current.ID = "existing-" + expectedPath
+	}
+	if node.ID == "" {
+		node.ID = current.ID
+	}
+	if current.ID != node.ID {
+		return repository.ErrPathChanged
+	}
+	cp := *node
+	r.nodes[expectedPath] = &cp
+	return nil
+}
+
+func (r *hRepo) DeleteFile(_ context.Context, p string) (*repository.VFSNode, error) {
+	node, ok := r.nodes[p]
+	if !ok {
+		return nil, repository.ErrFileNotFound
+	}
+	if node.Kind == domain.KindDirectory {
+		return nil, repository.ErrIsDirectory
+	}
+	cp := *node
+	delete(r.nodes, p)
+	return &cp, nil
 }
 
 func (r *hRepo) Delete(_ context.Context, p string) error {
@@ -209,8 +244,26 @@ func (t *hTx) Root(ctx context.Context) (*repository.VFSNode, error) { return t.
 func (t *hTx) FindByPath(ctx context.Context, p string) (*repository.VFSNode, error) {
 	return t.repo.FindByPath(ctx, p)
 }
+func (t *hTx) FindByPathForUpdate(ctx context.Context, p string) (*repository.VFSNode, error) {
+	return t.repo.FindByPath(ctx, p)
+}
+func (t *hTx) FindByPathForShare(ctx context.Context, p string) (*repository.VFSNode, error) {
+	return t.repo.FindByPath(ctx, p)
+}
+func (t *hTx) CreateBounded(ctx context.Context, node *repository.VFSNode) error {
+	if _, exists := t.repo.nodes[node.AbsolutePath]; exists {
+		return repository.ErrFileExists
+	}
+	return t.repo.Create(ctx, node)
+}
 func (t *hTx) Update(ctx context.Context, node *repository.VFSNode) error {
 	return t.repo.Update(ctx, node)
+}
+func (t *hTx) UpdateFileAtPath(ctx context.Context, node *repository.VFSNode, p string) error {
+	return t.repo.UpdateFileAtPath(ctx, node, p)
+}
+func (t *hTx) DeleteFile(ctx context.Context, p string) (*repository.VFSNode, error) {
+	return t.repo.DeleteFile(ctx, p)
 }
 func (t *hTx) Delete(ctx context.Context, p string) error { return t.repo.Delete(ctx, p) }
 func (t *hTx) MoveSubtree(ctx context.Context, src, dst string) error {

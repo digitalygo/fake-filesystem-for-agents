@@ -266,6 +266,8 @@ func (h *handler) command(w http.ResponseWriter, r *http.Request) {
 		result, err = h.svc.Touch(r.Context(), req.Path)
 	case "rm":
 		result, err = h.svc.Rm(r.Context(), req.Path, req.Recursive)
+	case "rm_file":
+		result, err = h.svc.RmFile(r.Context(), req.Path)
 	case "cp":
 		result, err = h.svc.Cp(r.Context(), req.Source, req.Destination, req.Recursive, req.Overwrite)
 	case "mv":
@@ -486,7 +488,7 @@ func absPatternValidator(pattern string) string {
 // validateRequestFields checks all path/pattern fields in the request before command dispatch.
 func validateRequestFields(req *CommandRequest, cmd string) error {
 	switch cmd {
-	case "ls", "read_file", "touch", "rm", "mkdir", "get_file_metadata":
+	case "ls", "read_file", "touch", "rm", "rm_file", "mkdir", "get_file_metadata":
 		if msg := absPathValidatorRequired(req.Path, "path"); msg != "" {
 			return errors.New(msg)
 		}

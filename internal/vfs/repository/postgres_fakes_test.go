@@ -39,6 +39,10 @@ func (r *fakeRow) Scan(dest ...any) error {
 				s := r.vals[i].(string)
 				*dp = &s
 			}
+		case *[]string:
+			if r.vals[i] != nil {
+				*dp = r.vals[i].([]string)
+			}
 		case *domain.NodeKind:
 			*dp = domain.NodeKind(r.vals[i].(string))
 		case *time.Time:
@@ -125,9 +129,16 @@ type fakeQuerier struct {
 	queryRowCalls int
 	queryCalls    int
 	execCalls     int
+
+	lastQueryRowSQL  string
+	lastQueryRowArgs []any
+	lastQuerySQL     string
+	lastExecSQL      string
 }
 
 func (q *fakeQuerier) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	q.lastQueryRowSQL = sql
+	q.lastQueryRowArgs = args
 	var vals []any
 	var ferr error
 	if q.queryRowCalls < len(q.queryRowErrs) {
@@ -144,6 +155,7 @@ func (q *fakeQuerier) QueryRow(ctx context.Context, sql string, args ...any) pgx
 }
 
 func (q *fakeQuerier) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	q.lastQuerySQL = sql
 	if q.queryCalls < len(q.queryErrs) {
 		ferr := q.queryErrs[q.queryCalls]
 		q.queryCalls++
@@ -160,21 +172,16 @@ func (q *fakeQuerier) Query(ctx context.Context, sql string, args ...any) (pgx.R
 }
 
 func (q *fakeQuerier) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	if q.execCalls < len(q.execErrs) {
-		ferr := q.execErrs[q.execCalls]
-		q.execCalls++
-		if ferr != nil {
-			return pgconn.NewCommandTag(""), ferr
-		}
-	}
-	var tag pgconn.CommandTag
-	if q.execCalls < len(q.execTags) {
-		tag = q.execTags[q.execCalls]
-	} else {
-		tag = pgconn.NewCommandTag("SELECT 0")
-	}
+	q.lastExecSQL = sql
+	call := q.execCalls
 	q.execCalls++
-	return tag, nil
+	if call < len(q.execErrs) && q.execErrs[call] != nil {
+		return pgconn.NewCommandTag(""), q.execErrs[call]
+	}
+	if call < len(q.execTags) {
+		return q.execTags[call], nil
+	}
+	return pgconn.NewCommandTag("SELECT 0"), nil
 }
 
 func makeRepo(q querier) *postgresRepo {

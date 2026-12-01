@@ -36,6 +36,7 @@ Every non-streaming response is JSON with this structure:
 |-------|------|-------------|
 | `response` | string | Always present. Contains command output or error text. |
 | `truncated` | boolean | Present when output was cut short by limits. Omitted when `false`. |
+| `mutation` | object | Present only on committed success for `write_file` and `rm_file`. Absent on command errors and on HTTP 500. See the mutation contract below. |
 
 ### HTTP status codes
 
@@ -114,7 +115,7 @@ All commands share the same request body schema. Only the fields relevant to eac
 
 | Field | Type | Used by |
 |-------|------|---------|
-| `path` | string | `ls`, `read_file`, `touch`, `rm`, `mkdir`, `tree`, `edit_file`, `write_file`, `get_file_metadata`, `grep` |
+| `path` | string | `ls`, `read_file`, `touch`, `rm`, `rm_file`, `mkdir`, `tree`, `edit_file`, `write_file`, `get_file_metadata`, `grep` |
 | `source` | string | `cp`, `mv`, `convert_file`, `create_zip`, `extract_zip` |
 | `destination` | string | `cp`, `mv`, `convert_file`, `create_zip`, `extract_zip` |
 | `from` | int | `read_file` |
@@ -287,6 +288,31 @@ Behavior:
 - Non-empty directory without `recursive: true`: `rm: cannot remove '<path>': Directory not empty`.
 - Root `/`: always rejected.
 - Not found: error in `response`.
+- Legacy `rm` is unchanged by `rm_file`. It can still remove an empty directory and, with `recursive: true`, a non-empty directory.
+
+---
+
+### `rm_file`
+
+Remove exactly one ordinary file. This is the file-only delete operation for consumers that need a committed delete receipt with stable file identity.
+
+```bash
+curl -s -X POST http://localhost:8080/v1/filesystem/commands/rm_file \
+  -H 'Content-Type: application/json' \
+  -d '{"path":"/projects/old.txt"}'
+```
+
+| Field | Required | Default | Description |
+|-------|----------|---------|-------------|
+| `path` | Yes | — | Absolute path to the file to remove |
+
+Behavior:
+
+- Takes `path` only. There is no `recursive` or `overwrite` field for this command.
+- Succeeds only when the target is an existing ordinary file. The storage delete checks the canonical path and the file kind in one operation and returns the deleted row identity.
+- Empty directory, non-empty directory, missing path, root `/`, and managed namespace targets return a command error in `response` with no `mutation` field. Directories and their descendants are never removed by this command.
+- On success the response carries a `mutation` with `kind: "deleted"` and the same `file_id` the file had before deletion.
+- Do not send `rm_file` to an older server and fall back to `rm`. An older server rejects the command with HTTP 400 `unknown command: rm_file` and removes nothing. Treat that as a capability error.
 
 ---
 
@@ -488,6 +514,39 @@ Behavior:
 - Missing parent directory: error.
 - Root path: error.
 - If both text and binary are provided, both are persisted.
+- If binary storage copies the upload but fails to remove the temporary object, the write does not commit. The API returns HTTP 500 with `{"response":"internal server error"}` and no `mutation`. After database rollback, the server makes a bounded, best-effort attempt to remove only that upload's temporary object. If cleanup still fails, the temporary object may remain. The server does not delete the final blob, which may already back other committed files.
+- On committed success the response carries a `mutation` with `kind: "created"` or `kind: "updated"`. The kind is derived inside the write transaction from the state locked on the target path (and, on creation, a shared row lock on the immediate parent directory), not from a pre-write lookup. A no-clobber refusal, a directory target, a missing parent, and a managed denial return no `mutation` field.
+
+---
+
+### File mutation contract
+
+`write_file` and `rm_file` return an additive `mutation` object on committed success:
+
+```json
+{
+  "response": "",
+  "mutation": {
+    "kind": "created",
+    "path": "/projects/file.txt",
+    "file_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+  }
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `kind` | string | One of `created`, `updated`, `deleted`. `created` and `updated` come from `write_file`; `deleted` comes from `rm_file`. |
+| `path` | string | The normalized authorized absolute virtual path that committed. |
+| `file_id` | string | Opaque file incarnation token. It is stable across updates and across the delete of the same incarnation. Delete followed by recreate at the same path produces a new `file_id`. It never contains the raw node UUID, a storage bucket name, or an object key. |
+
+Rules for consumers:
+
+- Read `mutation` only from the response of the invoking call. There is no event broker, global feed, subscription, or durable outbox. Nothing is published to a consumer that did not make the call.
+- `mutation` is present only when the command committed on a mutation-aware server. A non-empty `response` and any HTTP 500 response carry no mutation and must not be treated as success.
+- An older pre-event server can return HTTP 200 on `write_file` with `response: ""` and no `mutation` field (`mutation` absent). When `mutation` is absent on an apparently empty 200 response, reconcile the path state before acting and do not claim a success notification.
+- If a write returns HTTP 500 or the response is lost (network timeout or transport failure), the outcome is ambiguous. The server may leave an unreferenced content-addressed final blob object in storage after a post-upload commit failure; that unreferenced key is expected and safe. The caller must not claim success and should reconcile with a read before retrying. There is no receipt replay or idempotency key for ordinary commands.
+- Managed namespace paths stay denied for these commands. The managed wiki API is a separate contract and is not affected.
 
 ---
 
