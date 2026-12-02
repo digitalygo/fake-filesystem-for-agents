@@ -17,20 +17,25 @@ import (
 // ── test helpers ───────────────────────────────────────────────────────────
 
 type fakeRepo struct {
-	nodes         map[string]*repository.VFSNode
-	blobs         map[string]*repository.BlobRecord
-	createErr     error
-	findErr       error
-	updateErr     error
-	deleteErr     error
-	moveErr       error
-	listErr       error
-	descErr       error
-	pingErr       error
-	beginTxErr    error
-	lockErr       error
-	blobRefs      map[string]bool
-	createBlobErr error
+	nodes           map[string]*repository.VFSNode
+	blobs           map[string]*repository.BlobRecord
+	seq             int
+	createErr       error
+	findErr         error
+	updateErr       error
+	deleteErr       error
+	moveErr         error
+	listErr         error
+	descErr         error
+	pingErr         error
+	beginTxErr      error
+	lockErr         error
+	blobRefs        map[string]bool
+	createBlobErr   error
+	lockCalls       []string
+	forUpdateCalls  []string
+	forShareCalls   []string
+	createdParentID *string
 }
 
 func newFakeRepo() *fakeRepo {
@@ -51,8 +56,10 @@ func (r *fakeRepo) Create(_ context.Context, node *repository.VFSNode) error {
 		return &fakeErr{msg: "duplicate key"}
 	}
 	cp := *node
-	cp.ID = "id-" + node.AbsolutePath
+	r.seq++
+	cp.ID = "id-" + node.AbsolutePath + "-" + fmt.Sprint(r.seq)
 	cp.PathTree = "root.s_xx"
+	node.ID = cp.ID
 	r.nodes[node.AbsolutePath] = &cp
 	return nil
 }
@@ -75,6 +82,44 @@ func (r *fakeRepo) Update(_ context.Context, node *repository.VFSNode) error {
 	}
 	r.nodes[node.AbsolutePath] = node
 	return nil
+}
+
+func (r *fakeRepo) UpdateFileAtPath(_ context.Context, node *repository.VFSNode, expectedPath string) error {
+	if r.updateErr != nil {
+		return r.updateErr
+	}
+	current, ok := r.nodes[expectedPath]
+	if !ok || current.Kind != domain.KindFile {
+		return repository.ErrPathChanged
+	}
+	if current.ID == "" {
+		current.ID = "existing-" + expectedPath
+	}
+	if node.ID == "" {
+		node.ID = current.ID
+	}
+	if current.ID != node.ID {
+		return repository.ErrPathChanged
+	}
+	cp := *node
+	r.nodes[expectedPath] = &cp
+	return nil
+}
+
+func (r *fakeRepo) DeleteFile(_ context.Context, p string) (*repository.VFSNode, error) {
+	if r.deleteErr != nil {
+		return nil, r.deleteErr
+	}
+	node, ok := r.nodes[p]
+	if !ok {
+		return nil, repository.ErrFileNotFound
+	}
+	if node.Kind == domain.KindDirectory {
+		return nil, repository.ErrIsDirectory
+	}
+	cp := *node
+	delete(r.nodes, p)
+	return &cp, nil
 }
 
 func (r *fakeRepo) Delete(_ context.Context, p string) error {
@@ -222,8 +267,11 @@ func (r *fakeRepo) DeleteBlob(_ context.Context, id string) error {
 	return nil
 }
 
-func (r *fakeRepo) LockScope(_ context.Context, _ string) error { return r.lockErr }
-func (r *fakeRepo) Ping(_ context.Context) error                { return r.pingErr }
+func (r *fakeRepo) LockScope(_ context.Context, p string) error {
+	r.lockCalls = append(r.lockCalls, p)
+	return r.lockErr
+}
+func (r *fakeRepo) Ping(_ context.Context) error { return r.pingErr }
 func (r *fakeRepo) BeginTx(_ context.Context) (repository.Tx, error) {
 	if r.beginTxErr != nil {
 		return nil, r.beginTxErr
@@ -246,8 +294,32 @@ func (t *fakeTx) Root(ctx context.Context) (*repository.VFSNode, error) {
 func (t *fakeTx) FindByPath(ctx context.Context, p string) (*repository.VFSNode, error) {
 	return t.repo.FindByPath(ctx, p)
 }
+func (t *fakeTx) FindByPathForUpdate(ctx context.Context, p string) (*repository.VFSNode, error) {
+	t.repo.forUpdateCalls = append(t.repo.forUpdateCalls, p)
+	return t.repo.FindByPath(ctx, p)
+}
+func (t *fakeTx) FindByPathForShare(ctx context.Context, p string) (*repository.VFSNode, error) {
+	t.repo.forShareCalls = append(t.repo.forShareCalls, p)
+	return t.repo.FindByPath(ctx, p)
+}
+func (t *fakeTx) CreateBounded(ctx context.Context, node *repository.VFSNode) error {
+	if t.repo.createErr != nil {
+		return t.repo.createErr
+	}
+	if _, exists := t.repo.nodes[node.AbsolutePath]; exists {
+		return repository.ErrFileExists
+	}
+	t.repo.createdParentID = node.ParentID
+	return t.repo.Create(ctx, node)
+}
 func (t *fakeTx) Update(ctx context.Context, node *repository.VFSNode) error {
 	return t.repo.Update(ctx, node)
+}
+func (t *fakeTx) UpdateFileAtPath(ctx context.Context, node *repository.VFSNode, p string) error {
+	return t.repo.UpdateFileAtPath(ctx, node, p)
+}
+func (t *fakeTx) DeleteFile(ctx context.Context, p string) (*repository.VFSNode, error) {
+	return t.repo.DeleteFile(ctx, p)
 }
 func (t *fakeTx) Delete(ctx context.Context, p string) error {
 	return t.repo.Delete(ctx, p)
@@ -298,12 +370,12 @@ func (e *fakeErr) Error() string { return e.msg }
 // ── stub blob store ────────────────────────────────────────────────────────
 
 type fakeBlob struct {
-	putErr         error
-	pingErr        error
-	tempUploadErr  error
-	commitTempErr  error
-	store          map[string][]byte
-	seq            int
+	putErr        error
+	pingErr       error
+	tempUploadErr error
+	commitTempErr error
+	store         map[string][]byte
+	seq           int
 }
 
 func newFakeBlob() *fakeBlob {

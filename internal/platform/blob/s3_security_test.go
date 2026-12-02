@@ -194,11 +194,16 @@ func TestErrorsDoNotLeakInternals(t *testing.T) {
 	}
 }
 
-func TestCommitTempRollbackOnDeleteFailure(t *testing.T) {
+func TestCommitTempPreservesSharedKeyOnTempDeleteFailure(t *testing.T) {
 	t.Parallel()
 
+	content := []byte("delete-failure-test")
+	dstHash := sha256.Sum256(content)
+	sharedKey := hex.EncodeToString(dstHash[:])
+	// The same content is already committed and may be referenced by other files.
+	objects := map[string][]byte{testS3Prefix + "/" + sharedKey: content}
 	var mu sync.Mutex
-	objects := make(map[string][]byte)
+	var deleteKeys []string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimPrefix(r.URL.Path, "/")
@@ -245,6 +250,9 @@ func TestCommitTempRollbackOnDeleteFailure(t *testing.T) {
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 		case http.MethodDelete:
+			mu.Lock()
+			deleteKeys = append(deleteKeys, key)
+			mu.Unlock()
 			if strings.HasPrefix(key, testS3Prefix+"/tmp/") {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
@@ -272,8 +280,6 @@ func TestCommitTempRollbackOnDeleteFailure(t *testing.T) {
 		t.Fatalf("NewS3Store: %v", err)
 	}
 	ctx := context.Background()
-	content := []byte("delete-failure-test")
-
 	token, err := store.TempUpload(ctx, bytes.NewReader(content), int64(len(content)))
 	if err != nil {
 		t.Fatalf("TempUpload: %v", err)
@@ -287,10 +293,26 @@ func TestCommitTempRollbackOnDeleteFailure(t *testing.T) {
 		t.Errorf("CommitTemp should return empty key on failure, got %q", key)
 	}
 
-	dstHash := sha256.Sum256(content)
-	_, openErr := store.Open(ctx, hex.EncodeToString(dstHash[:]))
-	if openErr == nil {
-		t.Error("destination key should not exist after rollback")
+	mu.Lock()
+	deletes := append([]string(nil), deleteKeys...)
+	mu.Unlock()
+	if len(deletes) == 0 {
+		t.Fatal("CommitTemp did not attempt temp cleanup")
+	}
+	for _, deleted := range deletes {
+		if want := testS3Prefix + "/" + token; deleted != want {
+			t.Errorf("unexpected DELETE for %q; only the temp object %q may be deleted", deleted, want)
+		}
+	}
+
+	rc, err := store.Open(ctx, sharedKey)
+	if err != nil {
+		t.Fatalf("previously committed shared object is no longer readable: %v", err)
+	}
+	defer rc.Close()
+	got, err := io.ReadAll(rc)
+	if err != nil || !bytes.Equal(got, content) {
+		t.Errorf("shared object = %q, err = %v; want %q", got, err, content)
 	}
 }
 
@@ -449,7 +471,7 @@ func TestTempUploadNoRetryOnNonTransient(t *testing.T) {
 	}
 }
 
-func TestCommitTempFailsWhenAllDeletesFail(t *testing.T) {
+func TestCommitTempReportsCleanupErrorWhenEveryDeleteFails(t *testing.T) {
 	t.Parallel()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -470,6 +492,9 @@ func TestCommitTempFailsWhenAllDeletesFail(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusOK)
 		case http.MethodDelete:
+			if !strings.HasPrefix(parts[1], testS3Prefix+"/tmp/") {
+				t.Errorf("unexpected DELETE outside the temp namespace: %q", parts[1])
+			}
 			w.WriteHeader(http.StatusInternalServerError)
 		default:
 			w.WriteHeader(http.StatusOK)
@@ -490,7 +515,7 @@ func TestCommitTempFailsWhenAllDeletesFail(t *testing.T) {
 		t.Fatalf("NewS3Store: %v", err)
 	}
 	ctx := context.Background()
-	content := []byte("double-delete-fail")
+	content := []byte("persistent-delete-failure")
 
 	token, err := store.TempUpload(ctx, bytes.NewReader(content), int64(len(content)))
 	if err != nil {
@@ -498,8 +523,8 @@ func TestCommitTempFailsWhenAllDeletesFail(t *testing.T) {
 	}
 
 	key, err := store.CommitTemp(ctx, token)
-	if err == nil {
-		t.Fatal("CommitTemp should fail when both deletes fail")
+	if err == nil || err.Error() != "blob: s3 commit temp: cleanup failed" {
+		t.Fatalf("CommitTemp error = %v, want sanitized cleanup error", err)
 	}
 	if key != "" {
 		t.Errorf("CommitTemp should return empty key on failure, got %q", key)

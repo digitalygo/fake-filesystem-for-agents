@@ -120,6 +120,7 @@ paths:
               - read_file
               - touch
               - rm
+              - rm_file
               - cp
               - mv
               - mkdir
@@ -166,6 +167,10 @@ paths:
                 value:
                   path: "/home/olddir"
                   recursive: true
+              rm_file:
+                summary: Remove exactly one ordinary file
+                value:
+                  path: "/home/oldfile.txt"
               cp:
                 summary: Copy a file
                 value:
@@ -342,6 +347,30 @@ paths:
                     response: "job enqueued"
                     job_id: "abc-123-def"
                     status: "pending"
+                write_file_created:
+                  summary: Successful write_file create with mutation
+                  value:
+                    response: ""
+                    mutation:
+                      kind: created
+                      path: "/home/file.txt"
+                      file_id: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                write_file_updated:
+                  summary: Successful write_file overwrite with mutation
+                  value:
+                    response: ""
+                    mutation:
+                      kind: updated
+                      path: "/home/file.txt"
+                      file_id: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                rm_file_deleted:
+                  summary: Successful rm_file delete with mutation
+                  value:
+                    response: ""
+                    mutation:
+                      kind: deleted
+                      path: "/home/file.txt"
+                      file_id: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
                 convert_file_error:
                   summary: Conversion validation error
                   value:
@@ -384,7 +413,10 @@ paths:
           description: |
             Infrastructure failure. The server encountered an internal error
             (database, blob storage, or unexpected condition). The error
-            message is sanitized.
+            message is sanitized and no mutation is returned. A binary
+            `write_file` whose temporary upload cleanup fails does not commit;
+            the server retries cleanup only for that upload on a best-effort
+            basis and does not delete the shared final blob.
           content:
             application/json:
               schema:
@@ -980,6 +1012,38 @@ components:
             Present for async archive commands containing the initial job
             status (`"pending"` for `create_zip`/`extract_zip`, `"received"`
             for `upload-extract`).
+        mutation:
+          $ref: "#/components/schemas/Mutation"
+
+    Mutation:
+      type: object
+      required: [kind, path, file_id]
+      description: |
+        Additive committed-mutation receipt returned only on success by
+        `write_file` (`created` or `updated`) and `rm_file` (`deleted`).
+        Absent on command errors and on HTTP 500. There is no broker,
+        subscription, or replay for this receipt; it is available only to
+        the invoking caller in the command response.
+      properties:
+        kind:
+          type: string
+          enum: [created, updated, deleted]
+          description: |
+            Committed disposition derived inside the storage transaction.
+            `file_id` is stable across updates and across the delete of
+            the same incarnation; delete followed by recreate produces a
+            new `file_id`.
+        path:
+          type: string
+          description: |
+            Normalized authorized absolute virtual path that committed.
+          example: "/home/newfile.txt"
+        file_id:
+          type: string
+          description: |
+            Opaque file incarnation token. It never contains the raw node
+            UUID, a bucket name, or an object key.
+          example: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 
     CommandRequest:
       type: object
@@ -1004,7 +1068,7 @@ components:
             Absolute filesystem path (e.g. `/home/file.txt`). Must start
             with `/` and contain no traversal segments.
 
-            Used by: `ls`, `read_file`, `touch`, `rm`, `mkdir`, `tree`,
+            Used by: `ls`, `read_file`, `touch`, `rm`, `rm_file`, `mkdir`, `tree`,
             `edit_file`, `write_file`, `grep`, `get_file_metadata`.
           example: "/home/notes.txt"
 

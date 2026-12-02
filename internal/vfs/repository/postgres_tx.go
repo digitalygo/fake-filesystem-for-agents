@@ -39,9 +39,36 @@ func (t *postgresTx) Create(ctx context.Context, node *VFSNode) error {
 func (t *postgresTx) FindByPath(ctx context.Context, p string) (*VFSNode, error) {
 	return findNodeByPath(ctx, t.q, p)
 }
+func (t *postgresTx) FindByPathForUpdate(ctx context.Context, p string) (*VFSNode, error) {
+	return findNodeByPathForUpdate(ctx, t.q, p)
+}
+func (t *postgresTx) FindByPathForShare(ctx context.Context, p string) (*VFSNode, error) {
+	return findNodeByPathForShare(ctx, t.q, p)
+}
+func (t *postgresTx) CreateBounded(ctx context.Context, node *VFSNode) error {
+	normalized, err := validateCreateInput(node)
+	if err != nil {
+		return err
+	}
+	node.AbsolutePath = normalized
+	ptree, err := path.ToLTREE(normalized)
+	if err != nil {
+		return fmt.Errorf("repository: %w", err)
+	}
+	node.PathTree = ptree
+	return createBoundedLocked(ctx, t.q, node, normalized)
+}
 func (t *postgresTx) Update(ctx context.Context, node *VFSNode) error {
 	r := &postgresRepo{q: t.q}
 	return r.Update(ctx, node)
+}
+func (t *postgresTx) UpdateFileAtPath(ctx context.Context, node *VFSNode, expectedPath string) error {
+	r := &postgresRepo{q: t.q}
+	return r.UpdateFileAtPath(ctx, node, expectedPath)
+}
+func (t *postgresTx) DeleteFile(ctx context.Context, p string) (*VFSNode, error) {
+	r := &postgresRepo{q: t.q}
+	return r.DeleteFile(ctx, p)
 }
 func (t *postgresTx) Delete(ctx context.Context, p string) error {
 	normalized, err := path.Validate(p)

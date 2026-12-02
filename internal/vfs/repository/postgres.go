@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"sort"
@@ -91,7 +92,25 @@ func createLocked(ctx context.Context, q querier, node *VFSNode, normalized stri
 		}
 		parentID = &pn.ID
 	}
-	name := path.Base(normalized)
+	return insertNode(ctx, q, parentID, path.Base(normalized), node)
+}
+func createBoundedLocked(ctx context.Context, q querier, node *VFSNode, normalized string) error {
+	if normalized != "/" && (node.ParentID == nil || *node.ParentID == "") {
+		return fmt.Errorf("repository: CreateBounded requires parent ID for %q", normalized)
+	}
+	err := insertNode(ctx, q, node.ParentID, path.Base(normalized), node)
+	if err != nil {
+		if isManagedDenied(err) {
+			return ErrManagedDenied
+		}
+		if isUniqueViolation(err) {
+			return ErrFileExists
+		}
+		return fmt.Errorf("repository: %w", err)
+	}
+	return nil
+}
+func insertNode(ctx context.Context, q querier, parentID *string, name string, node *VFSNode) error {
 	return q.QueryRow(ctx, `
 		INSERT INTO vfs_nodes (parent_id, name, absolute_path, path_tree, node_kind, content_text, blob_id, size_bytes, mime_type, checksum_sha256)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -127,6 +146,119 @@ func (r *postgresRepo) Update(ctx context.Context, node *VFSNode) error {
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("repository: Update: node %s not found", node.ID)
+	}
+	return nil
+}
+
+const managedDeniedMessage = "managed namespace requires structured access"
+
+func isManagedDenied(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42501" && pgErr.Message == managedDeniedMessage
+}
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+func (r *postgresRepo) DeleteFile(ctx context.Context, absolutePath string) (*VFSNode, error) {
+	normalized, err := path.Validate(absolutePath)
+	if err != nil {
+		return nil, fmt.Errorf("repository: DeleteFile: %w", err)
+	}
+	if normalized == "/" {
+		return nil, fmt.Errorf("repository: DeleteFile: cannot delete root")
+	}
+	var deleted *VFSNode
+	err = r.withTx(ctx, func(ctx context.Context, q querier) error {
+		if err := lockPath(ctx, q, normalized); err != nil {
+			return err
+		}
+		var targetID string
+		var targetKind domain.NodeKind
+		lockErr := q.QueryRow(ctx, `
+			SELECT n.id, n.node_kind
+			FROM vfs_nodes n
+			WHERE n.absolute_path = $1
+			  AND NOT EXISTS (
+				SELECT 1 FROM vfs_managed_scopes managed
+				WHERE n.absolute_path = managed.root_path
+				   OR starts_with(n.absolute_path, managed.root_path || '/')
+			  )
+			FOR UPDATE OF n
+		`, normalized).Scan(&targetID, &targetKind)
+		if lockErr != nil {
+			if isManagedDenied(lockErr) {
+				return ErrManagedDenied
+			}
+			if isNoRows(lockErr) {
+				return ErrFileNotFound
+			}
+			return fmt.Errorf("repository: DeleteFile lookup: %w", lockErr)
+		}
+		if targetKind == domain.KindDirectory {
+			return ErrIsDirectory
+		}
+		if targetKind != domain.KindFile {
+			return fmt.Errorf("repository: DeleteFile: unexpected node kind %q", targetKind)
+		}
+		var hasChildren bool
+		childErr := q.QueryRow(ctx, `
+			SELECT EXISTS(SELECT 1 FROM vfs_nodes WHERE parent_id = $1)
+		`, targetID).Scan(&hasChildren)
+		if childErr != nil {
+			return fmt.Errorf("repository: DeleteFile child check: %w", childErr)
+		}
+		if hasChildren {
+			return fmt.Errorf("repository: DeleteFile: file %q has linked children", normalized)
+		}
+		node := &VFSNode{}
+		scanErr := q.QueryRow(ctx, `
+			DELETE FROM vfs_nodes
+			WHERE id = $1 AND absolute_path = $2 AND node_kind = 'file'
+			RETURNING id, absolute_path
+		`, targetID, normalized).Scan(&node.ID, &node.AbsolutePath)
+		if scanErr != nil {
+			if isManagedDenied(scanErr) {
+				return ErrManagedDenied
+			}
+			if isNoRows(scanErr) {
+				return ErrFileNotFound
+			}
+			return fmt.Errorf("repository: DeleteFile: %w", scanErr)
+		}
+		deleted = node
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return deleted, nil
+}
+func (r *postgresRepo) UpdateFileAtPath(ctx context.Context, node *VFSNode, expectedPath string) error {
+	if node == nil || node.ID == "" {
+		return fmt.Errorf("repository: UpdateFileAtPath requires node ID")
+	}
+	normalized, err := path.Validate(expectedPath)
+	if err != nil {
+		return fmt.Errorf("repository: UpdateFileAtPath: %w", err)
+	}
+	tag, err := r.q.Exec(ctx, `
+		UPDATE vfs_nodes SET
+			content_text = $1, blob_id = $2, size_bytes = $3,
+			mime_type = $4, checksum_sha256 = $5, updated_at = now()
+		WHERE id = $6 AND absolute_path = $7 AND node_kind = 'file'
+	`, node.ContentText, strToUUID(node.BlobID), node.SizeBytes,
+		node.MIMEType, encChecksum(node.Checksum), node.ID, normalized,
+	)
+	if err != nil {
+		if isManagedDenied(err) {
+			return ErrManagedDenied
+		}
+		return fmt.Errorf("repository: UpdateFileAtPath: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrPathChanged
 	}
 	return nil
 }
@@ -334,6 +466,56 @@ func findNodeByPath(ctx context.Context, q querier, absolutePath string) (*VFSNo
 	return node, nil
 }
 
+func findNodeByPathForUpdate(ctx context.Context, q querier, absolutePath string) (*VFSNode, error) {
+	return findNodeByPathWithLock(ctx, q, "FindByPathForUpdate", absolutePath, "FOR UPDATE OF n")
+}
+
+func findNodeByPathForShare(ctx context.Context, q querier, absolutePath string) (*VFSNode, error) {
+	return findNodeByPathWithLock(ctx, q, "FindByPathForShare", absolutePath, "FOR SHARE OF n")
+}
+
+func findNodeByPathWithLock(ctx context.Context, q querier, caller, absolutePath, lockClause string) (*VFSNode, error) {
+	normalized, err := path.Validate(absolutePath)
+	if err != nil {
+		return nil, fmt.Errorf("repository: %s: %w", caller, err)
+	}
+	node := &VFSNode{}
+	var parentID, blobID, checksum *string
+	err = q.QueryRow(ctx, `
+		SELECT n.id, n.parent_id::text, n.name, n.absolute_path, n.path_tree::text,
+		       n.node_kind, n.content_text, n.blob_id::text,
+		       n.size_bytes, n.mime_type, n.checksum_sha256::text,
+		       n.created_at, n.updated_at
+		FROM vfs_nodes n
+		WHERE n.absolute_path = $1
+		  AND NOT EXISTS (
+			SELECT 1 FROM vfs_managed_scopes managed
+			WHERE n.absolute_path = managed.root_path
+			   OR starts_with(n.absolute_path, managed.root_path || '/')
+		  )
+		`+lockClause, normalized).Scan(
+		&node.ID, &parentID, &node.Name, &node.AbsolutePath, &node.PathTree,
+		&node.Kind, &node.ContentText, &blobID,
+		&node.SizeBytes, &node.MIMEType, &checksum,
+		&node.CreatedAt, &node.UpdatedAt,
+	)
+	if err != nil {
+		if isNoRows(err) {
+			return nil, nil
+		}
+		if isManagedDenied(err) {
+			return nil, ErrManagedDenied
+		}
+		return nil, fmt.Errorf("repository: %s %q: %w", caller, normalized, err)
+	}
+	node.ParentID = parentID
+	node.BlobID = blobID
+	if checksum != nil {
+		node.Checksum = *checksum
+	}
+	return node, nil
+}
+
 func scanNodes(rows pgx.Rows) ([]*VFSNode, error) {
 	var nodes []*VFSNode
 	for rows.Next() {
@@ -452,6 +634,25 @@ func deleteSubtree(ctx context.Context, q querier, normalizedPath string) error 
 	return nil
 }
 
+func lockSubtreeRows(ctx context.Context, q querier, srcLTREE string) ([]string, error) {
+	var ids []string
+	err := q.QueryRow(ctx, `
+		SELECT array_agg(id::text)
+		FROM (
+			SELECT id
+			FROM vfs_nodes
+			WHERE path_tree <@ $1
+			  AND (node_kind = 'directory' OR path_tree = $1)
+			ORDER BY absolute_path
+			FOR UPDATE
+		) AS fenced
+	`, srcLTREE).Scan(&ids)
+	if err != nil {
+		return nil, fmt.Errorf("repository: MoveSubtree: lock source subtree: %w", err)
+	}
+	return ids, nil
+}
+
 func moveSubtreeCore(ctx context.Context, q querier, normalizedSrc, normalizedDst, dstParent string) error {
 	existing, err := findNodeByPath(ctx, q, normalizedDst)
 	if err != nil {
@@ -470,7 +671,8 @@ func moveSubtreeCore(ctx context.Context, q querier, normalizedSrc, normalizedDs
 	}
 
 	if dstParent != "/" {
-		dp, err := findNodeByPath(ctx, q, dstParent)
+		// An ancestor move can change this path without taking its advisory lock.
+		dp, err := findNodeByPathForShare(ctx, q, dstParent)
 		if err != nil {
 			return fmt.Errorf("repository: MoveSubtree: parent lookup %q: %w", dstParent, err)
 		}
@@ -493,28 +695,51 @@ func moveSubtreeCore(ctx context.Context, q querier, normalizedSrc, normalizedDs
 
 	newName := path.Base(normalizedDst)
 
-	tag, err := q.Exec(ctx, `
-		UPDATE vfs_nodes
-		SET
-			path_tree = CASE
-				WHEN path_tree = $2 THEN $3
-				ELSE $3 || subpath(path_tree, nlevel($2))
-			END,
-			absolute_path = CASE
-				WHEN path_tree = $2 THEN $1
-				ELSE $1 || substring(absolute_path FROM char_length($4) + 1)
-			END,
-			name = CASE
-				WHEN path_tree = $2 THEN $5
-				ELSE name
-			END
-		WHERE path_tree <@ $2
-	`, normalizedDst, srcLTREE, dstLTREE, normalizedSrc, newName)
+	fencedIDs, err := lockSubtreeRows(ctx, q, srcLTREE)
+	if err != nil {
+		return err
+	}
+
+	// The UPDATE can see directories absent from the locking snapshot. Check the
+	// actual moved rows so the caller rolls back if any lacked a prior fence.
+	var movedRoot, movedUnfenced bool
+	err = q.QueryRow(ctx, `
+		WITH moved AS (
+			UPDATE vfs_nodes
+			SET
+				path_tree = CASE
+					WHEN path_tree = $2 THEN $3
+					ELSE $3 || subpath(path_tree, nlevel($2))
+				END,
+				absolute_path = CASE
+					WHEN path_tree = $2 THEN $1
+					ELSE $1 || substring(absolute_path FROM char_length($4) + 1)
+				END,
+				name = CASE
+					WHEN path_tree = $2 THEN $5
+					ELSE name
+				END
+			WHERE path_tree <@ $2
+			RETURNING id, path_tree = $3 AS is_root,
+			          node_kind = 'directory' OR path_tree = $3 AS requires_fence
+		)
+		SELECT EXISTS (SELECT 1 FROM moved WHERE is_root),
+		       EXISTS (
+		           SELECT 1 FROM moved
+		           WHERE requires_fence AND NOT EXISTS (
+		               SELECT 1 FROM unnest($6::text[]) AS fenced(id)
+		               WHERE fenced.id = moved.id::text
+		           )
+		       )
+	`, normalizedDst, srcLTREE, dstLTREE, normalizedSrc, newName, fencedIDs).Scan(&movedRoot, &movedUnfenced)
 	if err != nil {
 		return fmt.Errorf("repository: MoveSubtree: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return fmt.Errorf("repository: MoveSubtree: no nodes moved")
+	if movedUnfenced {
+		return fmt.Errorf("repository: MoveSubtree: unfenced source subtree row")
+	}
+	if !movedRoot {
+		return fmt.Errorf("repository: MoveSubtree: source root not moved")
 	}
 
 	_, err = q.Exec(ctx, `

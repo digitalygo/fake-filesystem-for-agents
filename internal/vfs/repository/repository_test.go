@@ -15,8 +15,14 @@ func (r *stubRepo) FindByPath(_ context.Context, _ string) (*repository.VFSNode,
 	return nil, nil
 }
 func (r *stubRepo) Update(_ context.Context, _ *repository.VFSNode) error { return nil }
-func (r *stubRepo) Delete(_ context.Context, _ string) error              { return nil }
-func (r *stubRepo) MoveSubtree(_ context.Context, _, _ string) error      { return nil }
+func (r *stubRepo) UpdateFileAtPath(_ context.Context, _ *repository.VFSNode, _ string) error {
+	return nil
+}
+func (r *stubRepo) Delete(_ context.Context, _ string) error { return nil }
+func (r *stubRepo) DeleteFile(_ context.Context, _ string) (*repository.VFSNode, error) {
+	return nil, nil
+}
+func (r *stubRepo) MoveSubtree(_ context.Context, _, _ string) error { return nil }
 func (r *stubRepo) ListChildren(_ context.Context, _ string) ([]*repository.VFSNode, error) {
 	return nil, nil
 }

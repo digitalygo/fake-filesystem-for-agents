@@ -8,11 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/converter"
 	"github.com/digitalygo/fake-filesystem-for-agents/internal/platform/blob"
@@ -63,10 +63,11 @@ func NewCommandError(text string) *CommandError {
 
 // CommandResult is the unified response envelope for non-streaming commands.
 type CommandResult struct {
-	Response  string `json:"response"`
-	Truncated bool   `json:"truncated,omitempty"`
-	JobID     string `json:"job_id,omitempty"`
-	Status    string `json:"status,omitempty"`
+	Response  string    `json:"response"`
+	Truncated bool      `json:"truncated,omitempty"`
+	JobID     string    `json:"job_id,omitempty"`
+	Status    string    `json:"status,omitempty"`
+	Mutation  *Mutation `json:"mutation,omitempty"`
 }
 
 // BinaryResult holds streaming binary response data.
@@ -810,24 +811,64 @@ func (s *Service) WriteFile(ctx context.Context, p, contentText, contentBinary s
 	if path.IsRoot(normalized) {
 		return errResult("write_file: cannot write to root"), nil
 	}
-
 	if contentText == "" && contentBinary == "" {
 		return errResult("write_file: at least one of content_text or content_binary is required"), nil
 	}
 
-	parentPath := path.Parent(normalized)
-	parent, err := s.repo.FindByPath(ctx, parentPath)
+	var decoded []byte
+	var tempToken string
+	if contentBinary != "" {
+		decoded, err = base64.StdEncoding.DecodeString(contentBinary)
+		if err != nil {
+			return errResult("write_file: invalid base64 content_binary"), nil
+		}
+		tempToken, err = s.blob.TempUpload(ctx, bytes.NewReader(decoded), int64(len(decoded)))
+		if err != nil {
+			return CommandResult{}, fmt.Errorf("write_file: %w", err)
+		}
+		// Register before deferring rollback so cleanup runs after the transaction releases its locks.
+		defer func() {
+			if tempToken != "" {
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancel()
+				_ = s.blob.AbortTemp(cleanupCtx, tempToken)
+			}
+		}()
+	}
+
+	tx, err := s.repo.BeginTx(ctx)
 	if err != nil {
 		return CommandResult{}, fmt.Errorf("write_file: %w", err)
 	}
-	if parent == nil || parent.Kind != domain.KindDirectory {
+	defer tx.Rollback(ctx)
+
+	parentPath := path.Parent(normalized)
+	if err := tx.LockScope(ctx, normalized); err != nil {
+		return CommandResult{}, fmt.Errorf("write_file: %w", err)
+	}
+
+	parent, err := tx.FindByPath(ctx, parentPath)
+	if err != nil {
+		if errors.Is(err, repository.ErrManagedDenied) {
+			return errResult("managed namespace access denied"), nil
+		}
+		return CommandResult{}, fmt.Errorf("write_file: %w", err)
+	}
+	if parent == nil || parent.AbsolutePath != parentPath || parent.Kind != domain.KindDirectory {
 		return errResult("write_file: cannot create '%s': No such file or directory", normalized), nil
 	}
 
-	existing, err := s.repo.FindByPath(ctx, normalized)
+	existing, err := tx.FindByPathForUpdate(ctx, normalized)
 	if err != nil {
+		if errors.Is(err, repository.ErrManagedDenied) {
+			return errResult("managed namespace access denied"), nil
+		}
 		return CommandResult{}, fmt.Errorf("write_file: %w", err)
 	}
+	if existing != nil && existing.AbsolutePath != normalized {
+		existing = nil
+	}
+
 	if existing != nil {
 		if !overwrite {
 			return errResult("write_file: cannot create '%s': File exists", normalized), nil
@@ -835,33 +876,34 @@ func (s *Service) WriteFile(ctx context.Context, p, contentText, contentBinary s
 		if existing.Kind == domain.KindDirectory {
 			return errResult("write_file: '%s': Is a directory", normalized), nil
 		}
+	} else {
+		parent, err = tx.FindByPathForShare(ctx, parentPath)
+		if err != nil {
+			if errors.Is(err, repository.ErrManagedDenied) {
+				return errResult("managed namespace access denied"), nil
+			}
+			return CommandResult{}, fmt.Errorf("write_file: %w", err)
+		}
+		if parent == nil || parent.AbsolutePath != parentPath || parent.Kind != domain.KindDirectory {
+			return errResult("write_file: cannot create '%s': No such file or directory", normalized), nil
+		}
 	}
 
 	var blobID *string
 	var sizeBytes int64
 	var mimeType string
-	var checksum string
-	var blobKey string // track blob key for compensating cleanup on failure.
-
-	if contentBinary != "" {
-		decoded, err := base64.StdEncoding.DecodeString(contentBinary)
-		if err != nil {
-			return errResult("write_file: invalid base64 content_binary"), nil
-		}
-		key, err := s.blob.Put(ctx, bytes.NewReader(decoded), int64(len(decoded)))
+	if tempToken != "" {
+		key, err := s.blob.CommitTemp(ctx, tempToken)
 		if err != nil {
 			return CommandResult{}, fmt.Errorf("write_file: %w", err)
 		}
-		blobKey = key
+		tempToken = ""
 		blobRec := &repository.BlobRecord{
 			StorageKey: key,
 			SizeBytes:  int64(len(decoded)),
 			MIMEType:   "application/octet-stream",
 		}
-		if err := s.repo.CreateBlob(ctx, blobRec); err != nil {
-			// Compensating cleanup: delete the orphaned blob object.
-			slog.Error("write_file: CreateBlob failed, cleaning up blob object", "key", key, "error", err)
-			_ = s.blob.Delete(ctx, key)
+		if err := tx.CreateBlob(ctx, blobRec); err != nil {
 			return CommandResult{}, fmt.Errorf("write_file: %w", err)
 		}
 		blobID = &blobRec.ID
@@ -870,21 +912,22 @@ func (s *Service) WriteFile(ctx context.Context, p, contentText, contentBinary s
 	}
 
 	textContent := contentText
+	var nodeID string
+	var kind string
 	if existing != nil {
 		existing.ContentText = textContent
 		existing.BlobID = blobID
 		existing.SizeBytes = sizeBytes
 		existing.MIMEType = mimeType
-		existing.Checksum = checksum
-		if err := s.repo.Update(ctx, existing); err != nil {
-			// Compensating cleanup on DB failure after blob upload.
-			if blobKey != "" {
-				slog.Error("write_file: Update failed, cleaning up blob", "key", blobKey, "error", err)
-				_ = s.blob.Delete(ctx, blobKey)
-				_ = s.repo.DeleteBlob(ctx, *blobID)
+		existing.Checksum = ""
+		if err := tx.UpdateFileAtPath(ctx, existing, normalized); err != nil {
+			if errors.Is(err, repository.ErrManagedDenied) {
+				return errResult("managed namespace access denied"), nil
 			}
 			return CommandResult{}, fmt.Errorf("write_file: %w", err)
 		}
+		nodeID = existing.ID
+		kind = MutationUpdated
 	} else {
 		size := int64(len(textContent))
 		if sizeBytes > 0 {
@@ -894,27 +937,36 @@ func (s *Service) WriteFile(ctx context.Context, p, contentText, contentBinary s
 		if mimeType != "" {
 			mt = mimeType
 		}
+		parentID := parent.ID
 		node := &repository.VFSNode{
+			ParentID:     &parentID,
 			AbsolutePath: normalized,
 			Kind:         domain.KindFile,
 			ContentText:  textContent,
 			BlobID:       blobID,
 			SizeBytes:    size,
 			MIMEType:     mt,
-			Checksum:     checksum,
 		}
-		if err := s.repo.Create(ctx, node); err != nil {
-			// Compensating cleanup on DB failure after blob upload.
-			if blobKey != "" {
-				slog.Error("write_file: Create failed, cleaning up blob", "key", blobKey, "error", err)
-				_ = s.blob.Delete(ctx, blobKey)
-				_ = s.repo.DeleteBlob(ctx, *blobID)
+		if err := tx.CreateBounded(ctx, node); err != nil {
+			if errors.Is(err, repository.ErrManagedDenied) {
+				return errResult("managed namespace access denied"), nil
+			}
+			if errors.Is(err, repository.ErrFileExists) {
+				return errResult("write_file: cannot create '%s': File exists", normalized), nil
 			}
 			return CommandResult{}, fmt.Errorf("write_file: %w", err)
 		}
+		nodeID = node.ID
+		kind = MutationCreated
 	}
 
-	return CommandResult{Response: ""}, nil
+	if err := tx.Commit(ctx); err != nil {
+		return CommandResult{}, fmt.Errorf("write_file: %w", err)
+	}
+	if nodeID == "" {
+		return CommandResult{}, fmt.Errorf("write_file: file identity missing")
+	}
+	return CommandResult{Response: "", Mutation: &Mutation{Kind: kind, Path: normalized, FileID: FileIDForNode(nodeID)}}, nil
 }
 
 // Glob finds files matching a glob pattern.

@@ -180,11 +180,12 @@ func TestPostgresTx_MoveSubtree_LockScope(t *testing.T) {
 		queryRowVals: [][]any{
 			nil,
 			dirScan("a", "/a"),
+			{[]string{"uuid-1", "uuid-2"}},
+			{true, false},
 		},
 		execTags: []pgconn.CommandTag{
 			pgconn.NewCommandTag("SELECT 0"),
 			pgconn.NewCommandTag("SELECT 0"),
-			pgconn.NewCommandTag("UPDATE 3"),
 			pgconn.NewCommandTag("UPDATE 1"),
 			pgconn.NewCommandTag("SELECT 0"),
 		},

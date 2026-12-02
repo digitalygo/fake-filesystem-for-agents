@@ -120,8 +120,14 @@ func (r *intRepo) FindByPath(_ context.Context, _ string) (*repository.VFSNode, 
 	panic("unexpected")
 }
 func (r *intRepo) Update(_ context.Context, _ *repository.VFSNode) error { panic("unexpected") }
-func (r *intRepo) Delete(_ context.Context, _ string) error              { panic("unexpected") }
-func (r *intRepo) MoveSubtree(_ context.Context, _, _ string) error      { panic("unexpected") }
+func (r *intRepo) UpdateFileAtPath(_ context.Context, _ *repository.VFSNode, _ string) error {
+	panic("unexpected")
+}
+func (r *intRepo) Delete(_ context.Context, _ string) error { panic("unexpected") }
+func (r *intRepo) DeleteFile(_ context.Context, _ string) (*repository.VFSNode, error) {
+	panic("unexpected")
+}
+func (r *intRepo) MoveSubtree(_ context.Context, _, _ string) error { panic("unexpected") }
 func (r *intRepo) ListChildren(_ context.Context, _ string) ([]*repository.VFSNode, error) {
 	panic("unexpected")
 }
@@ -176,6 +182,19 @@ func (t *intTx) Update(_ context.Context, _ *repository.VFSNode) error {
 		return t.updateErr
 	}
 	return nil
+}
+func (t *intTx) UpdateFileAtPath(_ context.Context, _ *repository.VFSNode, _ string) error {
+	panic("unexpected")
+}
+func (t *intTx) FindByPathForUpdate(_ context.Context, _ string) (*repository.VFSNode, error) {
+	panic("unexpected")
+}
+func (t *intTx) FindByPathForShare(_ context.Context, _ string) (*repository.VFSNode, error) {
+	panic("unexpected")
+}
+func (t *intTx) CreateBounded(_ context.Context, _ *repository.VFSNode) error { panic("unexpected") }
+func (t *intTx) DeleteFile(_ context.Context, _ string) (*repository.VFSNode, error) {
+	panic("unexpected")
 }
 func (t *intTx) LockScope(_ context.Context, p string) error {
 	t.lockCalls = append(t.lockCalls, p)
