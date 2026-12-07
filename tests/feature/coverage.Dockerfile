@@ -10,7 +10,7 @@
 # test-only signal helper is copied into its package inside this image build
 # and enabled with -tags coverageflush. The host source tree, production
 # Dockerfile, and production binary behavior are unchanged.
-FROM golang:1.26.9-alpine3.24@sha256:3082400e369fa24d5fc60bca20edab3f6d604e0c5a690ec66b295eff4dd87ade AS coverage-builder
+FROM golang:1.26.10-alpine3.24@sha256:9ce231b28998b32e116927c61aa5c406183061d4f3f2d61b292c88e7f6bdf7ca AS coverage-builder
 WORKDIR /build
 COPY . .
 ARG COVERAGE_PACKAGE=github.com/digitalygo/fake-filesystem-for-agents/...
