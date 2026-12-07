@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
-# Go 1.26.9 multi-stage build. Produces separate api, migrate, and converter binaries. Default build target: api (last stage).
+# Go 1.26.10 multi-stage build. Produces separate api, migrate, and converter binaries. Default build target: api (last stage).
 
 # ── builder ────────────────────────────────────────────────────────────────
-FROM golang:1.26.9-alpine3.24@sha256:3082400e369fa24d5fc60bca20edab3f6d604e0c5a690ec66b295eff4dd87ade AS builder
+FROM golang:1.26.10-alpine3.24@sha256:9ce231b28998b32e116927c61aa5c406183061d4f3f2d61b292c88e7f6bdf7ca AS builder
 WORKDIR /build
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o api ./cmd/api
