@@ -3,12 +3,18 @@ name: Docker publish
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag (vX.Y.Z with optional prerelease suffix)
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: docker-publish-${{ github.event.release.tag_name }}
+  group: docker-publish-${{ inputs.tag || github.event.release.tag_name }}
   cancel-in-progress: false
 
 jobs:
@@ -30,7 +36,7 @@ jobs:
       - name: Resolve release coordinates
         id: resolve
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
         run: |
           if [[ ! "${RELEASE_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha)\.([1-9][0-9]*))?$ ]]; then
             echo "::error::Release tag '${RELEASE_TAG}' is not a canonical release tag (vX.Y.Z or vX.Y.Z-alpha.N)"
@@ -51,10 +57,19 @@ jobs:
             echo "version=${version}"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Require published GitHub release for manual recovery
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
+            --jq '(.draft == false and .published_at != null)' | grep -Fxq true
+
       - name: Check out release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ github.event.release.tag_name }}
+          ref: ${{ format('refs/tags/{0}', steps.resolve.outputs.tag) }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -478,7 +493,7 @@ jobs:
       - name: Send KChat notification
         env:
           KCHAT_WEBHOOK_URL: ${{ secrets.KCHAT_WEBHOOK_URL }}
-          RELEASE_TAG: ${{ needs.validate.outputs.tag || github.event.release.tag_name }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag || inputs.tag || github.event.release.tag_name }}
           BRANCH: ${{ needs.validate.outputs.branch }}
           COMMIT_SHA: ${{ needs.validate.outputs.sha || github.sha }}
           VALIDATE_RESULT: ${{ needs.validate.result }}
