@@ -27,7 +27,7 @@ helper = importlib.util.module_from_spec(HELPER_SPEC)
 sys.modules[HELPER_SPEC.name] = helper
 HELPER_SPEC.loader.exec_module(helper)
 
-EXPECTED_TOOLCHAIN = "golang:1.26.9-alpine3.24@sha256:3082400e369fa24d5fc60bca20edab3f6d604e0c5a690ec66b295eff4dd87ade"
+EXPECTED_TOOLCHAIN = "golang:1.26.10-alpine3.24@sha256:9ce231b28998b32e116927c61aa5c406183061d4f3f2d61b292c88e7f6bdf7ca"
 
 EXPECTED_PINS = {
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1": "v7.0.1",
@@ -185,7 +185,7 @@ class TestToolchainParity(unittest.TestCase):
 
     def test_gomod_toolchain_parity(self):
         text = GOMOD_PATH.read_text(encoding="utf-8")
-        self.assertIn("go 1.26.9", text)
+        self.assertIn("go 1.26.10", text)
         self.assertNotIn("go 1.26.4", text)
 
     def test_helper_scripts_use_same_toolchain(self):

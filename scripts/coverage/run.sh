@@ -32,7 +32,7 @@ COVDATA_MERGED="${COVDATA_ROOT}/merged"
 FEATURE_RUN_ID_FILE="${COVERAGE_DIR}/feature.run-id"
 FEATURE_RUNNER="${REPO_ROOT}/tests/feature/run.sh"
 COVERAGE_TARGET=90.0
-GO_IMAGE="golang:1.26.9-alpine3.24@sha256:3082400e369fa24d5fc60bca20edab3f6d604e0c5a690ec66b295eff4dd87ade"
+GO_IMAGE="golang:1.26.10-alpine3.24@sha256:9ce231b28998b32e116927c61aa5c406183061d4f3f2d61b292c88e7f6bdf7ca"
 MODULE_PATH="github.com/digitalygo/fake-filesystem-for-agents"
 DOCKER="${DOCKER:-docker}"
 export DOCKER
