@@ -3,6 +3,9 @@ name: Docker publish
 on:
   release:
     types: [published]
+  push:
+    branches: [ci/recover-ghcr-1.1.0-alpha.5]
+    paths: [.github/workflows/docker-publish.yml]
   workflow_dispatch:
     inputs:
       tag:
@@ -14,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: docker-publish-${{ inputs.tag || github.event.release.tag_name }}
+  group: docker-publish-${{ github.event_name == 'push' && 'v1.1.0-alpha.5' || inputs.tag || github.event.release.tag_name }}
   cancel-in-progress: false
 
 jobs:
@@ -36,7 +39,7 @@ jobs:
       - name: Resolve release coordinates
         id: resolve
         env:
-          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && 'v1.1.0-alpha.5' || inputs.tag || github.event.release.tag_name }}
         run: |
           if [[ ! "${RELEASE_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha)\.([1-9][0-9]*))?$ ]]; then
             echo "::error::Release tag '${RELEASE_TAG}' is not a canonical release tag (vX.Y.Z or vX.Y.Z-alpha.N)"
@@ -58,7 +61,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Require published GitHub release for manual recovery
-        if: ${{ github.event_name == 'workflow_dispatch' }}
+        if: ${{ github.event_name != 'release' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
@@ -85,6 +88,10 @@ jobs:
           fi
           if ! git merge-base --is-ancestor "${sha}" "refs/remotes/origin/${BRANCH}"; then
             echo "::error::Release tag commit ${sha} is not reachable from release branch '${BRANCH}'"
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == push && "${sha}" != "2704a3f5d3f829b62f91fc9393617e71ede71e2b" ]]; then
+            echo "::error::Recovery tag does not match the expected release commit"
             exit 1
           fi
           {
@@ -493,7 +500,7 @@ jobs:
       - name: Send KChat notification
         env:
           KCHAT_WEBHOOK_URL: ${{ secrets.KCHAT_WEBHOOK_URL }}
-          RELEASE_TAG: ${{ needs.validate.outputs.tag || inputs.tag || github.event.release.tag_name }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag || github.event_name == 'push' && 'v1.1.0-alpha.5' || inputs.tag || github.event.release.tag_name }}
           BRANCH: ${{ needs.validate.outputs.branch }}
           COMMIT_SHA: ${{ needs.validate.outputs.sha || github.sha }}
           VALIDATE_RESULT: ${{ needs.validate.result }}
