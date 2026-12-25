@@ -329,7 +329,7 @@ class TestReleaseUnitMatrix(unittest.TestCase):
             "Build and push image by digest",
             "Verify pushed digest and container version",
             "Install checksum-verified Trivy in job scratch",
-            "Scan exact pushed digest for vulnerabilities and secrets",
+            "Scan exact pushed digest for secrets in image layers and config",
             "Write evidence artifact",
             "Upload evidence artifact",
         )
@@ -359,7 +359,7 @@ class TestReleaseUnitMatrix(unittest.TestCase):
             "Build and push image by digest",
             "Verify pushed digest and container version",
             "Install checksum-verified Trivy in job scratch",
-            "Scan exact pushed digest for vulnerabilities and secrets",
+            "Scan exact pushed digest for secrets in image layers and config",
             "Write evidence artifact",
             "Upload evidence artifact",
             "Write status artifact",
@@ -381,13 +381,21 @@ class TestReleaseUnitMatrix(unittest.TestCase):
                 indices.append(index)
         self.assertEqual(indices, sorted(indices))
         self.assertEqual(len(set(indices)), len(indices))
-        scan_index = indices[ordered_names.index("Scan exact pushed digest for vulnerabilities and secrets")]
+        scan_index = indices[ordered_names.index("Scan exact pushed digest for secrets in image layers and config")]
         scan = self.steps[scan_index]
-        self.assertIn("--scanners vuln --pkg-types os,library", scan)
-        self.assertIn("--severity HIGH,CRITICAL --ignore-unfixed=false", scan)
         self.assertIn("--scanners secret", scan)
         self.assertIn("--image-config-scanners secret", scan)
-        self.assertIn("evaluate-scans", scan)
+        self.assertIn("evaluate-secret-scan", scan)
+        for forbidden in (
+            "vuln",
+            "triage",
+            "disposition",
+            "--pkg-types",
+            "--ignore-unfixed",
+            "--severity HIGH,CRITICAL",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, scan)
         for step in self.steps:
             first_line = step.splitlines()[0]
             if "Write status artifact" in first_line or "Upload status artifact" in first_line:
@@ -532,38 +540,55 @@ class TestScanPolicy(unittest.TestCase):
         self.assertNotIn("aquasecurity/trivy-action@", self.text)
         self.assertNotIn("skip-setup-trivy", self.text)
 
-    def test_both_scans_target_exact_digest_and_run_unconditionally(self):
-        step = self._find_step("Scan exact pushed digest for vulnerabilities and secrets")
+    def test_secret_scan_targets_exact_digest_and_runs_unconditionally(self):
+        step = self._find_step("Scan exact pushed digest for secrets in image layers and config")
         self.assertIn("REFERENCE: ${{ steps.digest.outputs.reference }}", step)
         self.assertIn("--image-src remote", step)
         self.assertIn("--platform linux/amd64", step)
         self.assertIn("--ignorefile /dev/null", step)
-        self.assertIn("--scanners vuln --pkg-types os,library", step)
-        self.assertIn("--severity HIGH,CRITICAL --ignore-unfixed=false", step)
         self.assertIn("--scanners secret", step)
         self.assertIn("--image-config-scanners secret", step)
+        self.assertEqual(step.count("--scanners secret"), 1)
         self.assertEqual(step.count("--image-config-scanners"), 1)
         self.assertLess(step.index("--scanners secret"), step.index("--image-config-scanners secret"))
         self.assertIn("--severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL", step)
-        self.assertGreaterEqual(step.count("--exit-code 0 --format json"), 2)
+        self.assertEqual(step.count("--exit-code 0 --format json"), 1)
         self.assertIn("set +e", step)
-        self.assertIn("vuln_status=$?", step)
+        self.assertNotIn("vuln_status", step)
         self.assertIn("secret_status=$?", step)
-        self.assertLess(step.index("--scanners vuln"), step.index("--scanners secret"))
-        self.assertIn('"${REFERENCE}" >"${vuln_log}" 2>&1', step)
         self.assertIn('"${REFERENCE}" >"${secret_log}" 2>&1', step)
-        self.assertIn("evaluate-scans", step)
-        self.assertIn("--vuln-report", step)
+        self.assertIn("evaluate-secret-scan", step)
+        self.assertNotIn("evaluate-scans", step)
         self.assertIn("--secret-report", step)
-        self.assertIn("--vuln-exit \"${vuln_status}\"", step)
         self.assertIn("--secret-exit \"${secret_status}\"", step)
-        self.assertIn('--vuln-log "${vuln_log}"', step)
         self.assertIn('--secret-log "${secret_log}"', step)
-        self.assertLess(step.index('--vuln-log "${vuln_log}"'), step.index("rm -f"))
         self.assertLess(step.index('--secret-log "${secret_log}"'), step.index("rm -f"))
-        self.assertIn('rm -f "${vuln_log}" "${secret_log}" "${vuln_report}" "${secret_report}"', step)
+        self.assertIn('rm -f "${secret_log}" "${secret_report}"', step)
+        for forbidden in (
+            "vuln",
+            "triage",
+            "disposition",
+            "--pkg-types",
+            "--ignore-unfixed",
+            "--severity HIGH,CRITICAL",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, step)
         self.assertNotIn("continue-on-error", step)
         self.assertNotIn("if:", step)
+
+    def test_workflow_has_no_vulnerability_scan_or_disposition(self):
+        text = self.text.lower()
+        for forbidden in (
+            "vuln",
+            "triage",
+            "disposition",
+            "--pkg-types",
+            "--ignore-unfixed",
+            "vulnerabilities.json",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, text)
 
     def test_no_raw_report_or_scanner_cache_artifacts_uploaded(self):
         self.assertNotIn("skip-files", self.build_scan)
@@ -575,7 +600,7 @@ class TestScanPolicy(unittest.TestCase):
         self.assertEqual(len(uploads), 2)
         for upload in uploads:
             self.assertIn("if-no-files-found: error", upload)
-        self.assertNotIn("vulnerabilities.json", "\n".join(uploads))
+        self.assertNotIn("vulnerabilities.json", self.text)
         self.assertNotIn("secrets.json", "\n".join(uploads))
         self.assertNotIn("trivy", "\n".join(uploads).lower())
 

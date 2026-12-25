@@ -796,7 +796,7 @@ class TestBaselineContracts(unittest.TestCase):
         ):
             self.assertIn(fragment, self.agents)
 
-    def test_ci_spec_documents_canonical_contracts_and_pre_cutover_state(self):
+    def test_ci_spec_documents_canonical_contracts_and_post_cutover_state(self):
         inventory = json.loads(read(INVENTORY_PATH))
         alpha_sources = {
             source["id"]: source
@@ -815,8 +815,15 @@ class TestBaselineContracts(unittest.TestCase):
             "Docker tag mapping replaces '+' with '_'",
             "immutable digest",
             "complete set",
-            "stage: pre-cutover",
-            "fixable HIGH/CRITICAL vulnerability gate remains active",
+            "exact-digest post-push secret scan",
+            "no vulnerability scanner flag, severity gate, triage step, or release disposition step",
+            "stage: post-cutover",
+            "https://github.com/digitalygo/fake-filesystem-for-agents/actions/runs/51747644433",
+            "https://github.com/digitalygo/fake-filesystem-for-agents/issues/11",
+            "source SHA: 009093c50eacc7de98841693d93681b9284a0351 on branch alpha",
+            "no operational failures across all 6 pinned subjects",
+            "no ad-hoc release or deploy integration change",
+            "recorded risk exceptions: none",
             "separate trusted job",
             "no raw vulnerability or secret report is uploaded",
             "cutover condition",
@@ -844,7 +851,20 @@ class TestBaselineContracts(unittest.TestCase):
             [channel["branch"] for channel in inventory["channels"] if channel["status"] == "conditional"],
             ["dev", "beta", "main"],
         )
-        self.assertNotIn("live cutover succeeded", self.spec)
+        self.assertNotIn("stage: pre-cutover", self.spec)
+        self.assertNotIn(
+            "the existing Docker publish fixable HIGH/CRITICAL vulnerability gate remains active",
+            self.spec,
+        )
+        for subject in (
+            "ghcr.io/digitalygo/fake-filesystem-for-agents-api@sha256:3162dab9986e7a05fde6330878b791f2edf84f089cdbc70a59930643e4cca838",
+            "ghcr.io/digitalygo/fake-filesystem-for-agents-migrate@sha256:9aedd9af9a004b3764cd54708e2262533e7b4bdc8f69e102226390a63e116bf6",
+            "ghcr.io/digitalygo/fake-filesystem-for-agents-converter@sha256:7cb079768059c34e866da000c895ccc0fcb67d80d1794433c2a7db20da588d8b",
+            "ghcr.io/digitalygo/fake-filesystem-for-agents-api@sha256:c11141ec21a9013b88bd416f417585686674be88665fb9686ffd475ea405eb89",
+            "ghcr.io/digitalygo/fake-filesystem-for-agents-migrate@sha256:995b12d0e4b0a78f603959655d84b347d970a2be72f381663ed10d5a69ec747b",
+            "ghcr.io/digitalygo/fake-filesystem-for-agents-converter@sha256:8c5945570fa11df13c91eeb84684f04e30c243d6e711991191c39d9069217d7e",
+        ):
+            self.assertIn(subject, self.spec)
         for path in (
             ".github/workflows/weekly-vulnerability-monitoring.yml",
             ".github/scripts/weekly_vulnerability.py",

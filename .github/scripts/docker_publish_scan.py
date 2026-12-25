@@ -1,4 +1,4 @@
-"""Exact-digest scan report validation and sanitized publish-gate diagnostics."""
+"""Exact-digest secret scan validation and sanitized publish-gate diagnostics."""
 from __future__ import annotations
 
 import json
@@ -15,7 +15,6 @@ REFERENCE_RE = re.compile(
     r"[a-z0-9]+(?:[._/-][a-z0-9]+)*)@(?P<digest>sha256:[0-9a-f]{64})\Z"
 )
 PLATFORM_RE = re.compile(r"^(?P<os>[a-z0-9]+)/(?P<arch>[a-z0-9]+)\Z")
-BLOCKING_SEVERITIES = frozenset({"HIGH", "CRITICAL"})
 KNOWN_SEVERITIES = frozenset({"UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"})
 SCHEMA_VERSION = 2
 CONTAINER_IMAGE_TYPE = "container_image"
@@ -196,36 +195,22 @@ class ScanValidationError(ValueError):
 
 
 @dataclass(frozen=True)
-class VulnerabilityFinding:
-    vulnerability_id: str
-    package: str
-    installed_version: str
-    severity: str
-    fixed_version: str
-
-
-@dataclass(frozen=True)
 class SecretFinding:
     rule_id: str
     severity: str
 
 
 @dataclass(frozen=True)
-class ScanEvaluation:
+class SecretScanEvaluation:
     reference: str
     component: str | None
     platform: str
-    vulnerability_findings: tuple[VulnerabilityFinding, ...]
     secret_findings: tuple[SecretFinding, ...]
     operational_failures: tuple[str, ...]
 
     @property
     def failed(self) -> bool:
-        return bool(
-            self.vulnerability_findings
-            or self.secret_findings
-            or self.operational_failures
-        )
+        return bool(self.secret_findings or self.operational_failures)
 
 
 def _sanitize(value: object) -> str:
@@ -365,69 +350,6 @@ def _load_report(path: str) -> object:
         raise ScanValidationError("scan report is not valid JSON") from exc
 
 
-def _parse_vulnerability(entry: object) -> VulnerabilityFinding | None:
-    if not isinstance(entry, dict):
-        raise ScanValidationError("scan report contains a malformed vulnerability entry")
-    vulnerability_id = entry.get("VulnerabilityID")
-    package = entry.get("PkgName")
-    installed = entry.get("InstalledVersion")
-    severity = entry.get("Severity")
-    fixed = entry.get("FixedVersion")
-    if not isinstance(vulnerability_id, str) or not vulnerability_id.strip():
-        raise ScanValidationError(
-            "scan report contains a vulnerability without an identifier"
-        )
-    if not isinstance(package, str) or not package.strip():
-        raise ScanValidationError(
-            "scan report contains a vulnerability without a package name"
-        )
-    if not isinstance(installed, str) or not installed.strip():
-        raise ScanValidationError(
-            "scan report contains a vulnerability without an installed version"
-        )
-    if not isinstance(severity, str) or severity.upper() not in KNOWN_SEVERITIES:
-        raise ScanValidationError(
-            "scan report contains a vulnerability with malformed severity"
-        )
-    if fixed is not None and not isinstance(fixed, str):
-        raise ScanValidationError(
-            "scan report contains a vulnerability with a malformed fixed version"
-        )
-    normalized_severity = severity.upper()
-    fixed_version = (fixed or "").strip()
-    if (
-        normalized_severity not in BLOCKING_SEVERITIES
-        or not fixed_version
-    ):
-        return None
-    return VulnerabilityFinding(
-        vulnerability_id=_sanitize(vulnerability_id),
-        package=_sanitize(package),
-        installed_version=_sanitize(installed),
-        severity=normalized_severity,
-        fixed_version=_sanitize(fixed_version),
-    )
-
-
-def _vulnerability_findings(results: list[object]) -> tuple[VulnerabilityFinding, ...]:
-    findings: list[VulnerabilityFinding] = []
-    for result in results:
-        if not isinstance(result, dict):
-            raise ScanValidationError("scan report contains a malformed result entry")
-        vulnerabilities = result.get("Vulnerabilities")
-        if vulnerabilities is None:
-            continue
-        if not isinstance(vulnerabilities, list):
-            raise ScanValidationError(
-                "scan report contains a malformed Vulnerabilities result"
-            )
-        for entry in vulnerabilities:
-            finding = _parse_vulnerability(entry)
-            if finding is not None:
-                findings.append(finding)
-    return tuple(findings)
-
-
 def _secret_findings(results: list[object]) -> tuple[SecretFinding, ...]:
     findings: list[SecretFinding] = []
     for result in results:
@@ -565,85 +487,64 @@ def _classify_log_path(path: str) -> str:
     return classify_scan_log(raw.decode("utf-8", errors="replace"))
 
 
-def evaluate_scan_gate(
+def evaluate_secret_scan(
     *,
     reference: str,
-    vuln_report_path: str,
     secret_report_path: str,
-    vuln_exit_code: int,
     secret_exit_code: int,
     component: str | None = None,
     platform: str = SUPPORTED_PLATFORM,
-    vuln_log_path: str | None = None,
     secret_log_path: str | None = None,
-) -> ScanEvaluation:
+) -> SecretScanEvaluation:
     parse_expected_reference(reference)
     validate_platform(platform)
-    for label, code in (
-        ("vulnerability", vuln_exit_code),
-        ("secret", secret_exit_code),
+    if (
+        isinstance(secret_exit_code, bool)
+        or not isinstance(secret_exit_code, int)
+        or secret_exit_code < 0
     ):
-        if isinstance(code, bool) or not isinstance(code, int) or code < 0:
-            raise ScanValidationError(
-                f"{label} scan exit status {code!r} is invalid"
-            )
+        raise ScanValidationError(
+            f"secret scan exit status {secret_exit_code!r} is invalid"
+        )
 
     operational: list[str] = []
-    vulnerability_findings: tuple[VulnerabilityFinding, ...] = ()
     secret_findings: tuple[SecretFinding, ...] = ()
+    report_error: ScanValidationError | None = None
+    try:
+        report = _load_report(secret_report_path)
+        results = _validate_identity(
+            report,
+            expected_reference=reference,
+            expected_platform=platform,
+            label="secret",
+        )
+        secret_findings = _secret_findings(results)
+    except ScanValidationError as exc:
+        report_error = exc
+    cause = None
+    if (secret_exit_code != 0 or report_error is not None) and secret_log_path is not None:
+        cause = _classify_log_path(secret_log_path)
+    if secret_exit_code != 0:
+        message = f"secret scan command failed with exit status {secret_exit_code}"
+        if cause is not None:
+            message += f": {cause}"
+        operational.append(message)
+    if report_error is not None:
+        message = f"secret scan failed: {report_error}"
+        if secret_exit_code == 0 and cause is not None:
+            message += f"; cause: {cause}"
+        operational.append(message)
 
-    legs = (
-        (
-            "vulnerability",
-            vuln_report_path,
-            vuln_exit_code,
-            "vulnerability",
-            vuln_log_path,
-        ),
-        ("secret", secret_report_path, secret_exit_code, "secret", secret_log_path),
-    )
-    for label, path, exit_code, kind, log_path in legs:
-        report_error: ScanValidationError | None = None
-        try:
-            report = _load_report(path)
-            results = _validate_identity(
-                report,
-                expected_reference=reference,
-                expected_platform=platform,
-                label=label,
-            )
-            if kind == "vulnerability":
-                vulnerability_findings = _vulnerability_findings(results)
-            else:
-                secret_findings = _secret_findings(results)
-        except ScanValidationError as exc:
-            report_error = exc
-        leg_failed = exit_code != 0 or report_error is not None
-        cause = None
-        if leg_failed and log_path is not None:
-            cause = _classify_log_path(log_path)
-        if exit_code != 0:
-            message = f"{label} scan command failed with exit status {exit_code}"
-            if cause is not None:
-                message += f": {cause}"
-            operational.append(message)
-        if report_error is not None:
-            message = f"{label} scan failed: {report_error}"
-            if exit_code == 0 and cause is not None:
-                message += f"; cause: {cause}"
-            operational.append(message)
-
-    return ScanEvaluation(
+    return SecretScanEvaluation(
         reference=reference,
         component=component,
         platform=platform,
-        vulnerability_findings=vulnerability_findings,
         secret_findings=secret_findings,
         operational_failures=tuple(operational),
     )
 
 
-def format_diagnostics(result: ScanEvaluation) -> list[str]:
+def format_diagnostics(result: SecretScanEvaluation) -> list[str]:
     context = f"target={result.reference} platform={result.platform}"
     if result.component:
         context += f" component={_sanitize(result.component)}"
@@ -651,12 +552,6 @@ def format_diagnostics(result: ScanEvaluation) -> list[str]:
     for failure in result.operational_failures:
         lines.append(
             f"{context}: operational or incomplete scan failure: {failure}"
-        )
-    for finding in result.vulnerability_findings:
-        lines.append(
-            f"{context}: blocking fixable {finding.severity} vulnerability "
-            f"{finding.vulnerability_id} package={finding.package} "
-            f"installed={finding.installed_version} fixed={finding.fixed_version}"
         )
     for finding in result.secret_findings:
         lines.append(
@@ -669,8 +564,5 @@ def format_diagnostics(result: ScanEvaluation) -> list[str]:
             "and no tag will be created"
         )
     else:
-        lines.append(
-            f"{context}: scan gate passed; no fixable HIGH/CRITICAL "
-            "vulnerabilities and no secret findings"
-        )
+        lines.append(f"{context}: scan gate passed; no secret findings")
     return lines

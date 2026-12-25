@@ -12,7 +12,7 @@ repository id: 1274268511
 visibility: public, verified at runtime from trusted GitHub event metadata
 covers: ci, release, trigger-build, trigger-build-privileged, docker publish, docker publish privileged, weekly vulnerability monitoring, CODEOWNERS, and AGENTS baseline
 does not cover: product runtime contracts, Compose definitions, or protected DRC/EXP artifacts
-live evidence: this file records configured contracts and historical readiness facts; it does not claim a new live workflow run, release, publication, gate pass, or cutover
+live evidence: this file records configured contracts, the verified cutover pilot run and issue documented under weekly vulnerability monitoring, and historical readiness facts; it does not claim any additional live workflow run, release, publication, or gate pass
 ```
 
 ## Bundle components and outputs
@@ -26,7 +26,7 @@ outputs:
     migrate: container, repository-root Dockerfile target migrate, image ghcr.io/digitalygo/fake-filesystem-for-agents-migrate
     converter: container, repository-root Dockerfile target converter, image ghcr.io/digitalygo/fake-filesystem-for-agents-converter
 native and store outputs: none
-container outputs only: linux/amd64, DIGITALYGO_CONTAINER_VERSION runtime environment and OCI version label, immutable digest publication, exact-digest secret and vulnerability scan, complete tag set
+container outputs only: linux/amd64, DIGITALYGO_CONTAINER_VERSION runtime environment and OCI version label, immutable digest publication, exact-digest post-push secret scan, weekly vulnerability monitoring, complete tag set
 checksum-pinned runtime provisioning: repository-local composite action .github/actions/setup-python/action.yml backed by .github/actions/setup-python/setup-python.sh for Python 3.13.12 and job-local Docker Buildx plugin provisioning from official release assets, never unverified setup actions
 ```
 
@@ -103,7 +103,7 @@ build and scan order:
     Docker Buildx v0.39.1 is provisioned from the official docker/buildx release asset buildx-v0.39.1.linux-amd64 with SHA-256 903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4 into a job-local DOCKER_CONFIG Docker CLI plugin under runner.temp, with the checksum verified before installation or execution and DOCKER_CONFIG established before GHCR login so login credentials are preserved; the build-scan preflight explicitly guards Docker CLI/daemon and host tools, a docker-container builder is then created directly with the identical pinned BuildKit v0.35.2 image digest sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c, and the builder actually used is checked before build; no unverified setup action bootstraps the plugin
     build-scan and promotion provision crane v0.22.1 in job scratch, verify the upstream archive SHA-256 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0, and assert the selected path and version before registry operations
     verify the pushed digest and actual remote image config runtime DIGITALYGO_CONTAINER_VERSION plus OCI labels against the release version and commit
-    scan the exact remote digest, never a local rebuild or tag, for secrets in image layers and config in every mode and for fixable HIGH/CRITICAL vulnerabilities while pre-cutover; Trivy v0.69.3 Linux amd64 archive SHA-256 from the official release asset: 1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75
+    scan the exact remote digest, never a local rebuild or tag, for secrets in image layers and config in every mode only; no vulnerability scanner flag, severity gate, triage step, or release disposition step applies in docker publish after cutover; Trivy v0.69.3 Linux amd64 archive SHA-256 from the official release asset: 1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75
     on scan failure explain the sanitized cause directly in the visible job output and stop before any tag is created or moved
     promote all three tags only after all scans pass, using the complete evidence set for api, migrate, and converter
 version contract:
@@ -124,7 +124,20 @@ deployment event distinction: the existing renovate-run name is the optional Swa
 ## Weekly vulnerability monitoring
 
 ```text
-stage: pre-cutover; the existing Docker publish fixable HIGH/CRITICAL vulnerability gate remains active pending a successful manual cutover run
+stage: post-cutover; migrated to weekly vulnerability monitoring after the verified manual default-branch alpha pilot run
+cutover evidence:
+    pilot run: https://github.com/digitalygo/fake-filesystem-for-agents/actions/runs/51747644433
+    source SHA: 009093c50eacc7de98841693d93681b9284a0351 on branch alpha
+    pilot result: no operational failures across all 6 pinned subjects; the findings-only issue https://github.com/digitalygo/fake-filesystem-for-agents/issues/11 records exact branch alpha and scanned commit 009093c50eacc7de98841693d93681b9284a0351
+    pilot subjects:
+        ghcr.io/digitalygo/fake-filesystem-for-agents-api@sha256:3162dab9986e7a05fde6330878b791f2edf84f089cdbc70a59930643e4cca838
+        ghcr.io/digitalygo/fake-filesystem-for-agents-migrate@sha256:9aedd9af9a004b3764cd54708e2262533e7b4bdc8f69e102226390a63e116bf6
+        ghcr.io/digitalygo/fake-filesystem-for-agents-converter@sha256:7cb079768059c34e866da000c895ccc0fcb67d80d1794433c2a7db20da588d8b
+        ghcr.io/digitalygo/fake-filesystem-for-agents-api@sha256:c11141ec21a9013b88bd416f417585686674be88665fb9686ffd475ea405eb89
+        ghcr.io/digitalygo/fake-filesystem-for-agents-migrate@sha256:995b12d0e4b0a78f603959655d84b347d970a2be72f381663ed10d5a69ec747b
+        ghcr.io/digitalygo/fake-filesystem-for-agents-converter@sha256:8c5945570fa11df13c91eeb84684f04e30c243d6e711991191c39d9069217d7e
+    release and deploy integration: unchanged; no ad-hoc release or deploy integration change is part of this cutover
+    recorded risk exceptions: none
 workflow: .github/workflows/weekly-vulnerability-monitoring.yml
 actual files:
     .github/workflows/weekly-vulnerability-monitoring.yml
@@ -168,7 +181,7 @@ reports and issues:
     actionable HIGH/CRITICAL findings open or update the issue and leave the scan successful; operational failures fail the run; low and medium findings do not raise an issue on severity alone
     issue update records the affected branch, scanned commit, and whether vulnerabilities were found, the scan could not complete, or both; repeated alerts refresh the open issue; a clean scan leaves an open issue for manual closure
     valid suppressing entries in .security/vulnerabilities.json are exact-scope, reviewed through a PR, and expire; an agent cannot approve its own exception; not_affected, mitigated, and risk_accepted remain distinct
-cutover condition: no legacy gate cutover until one complete manual run on default branch alpha on GitHub scans and evaluates every inventoried subject with no operational failure and opens or updates the issue for actionable findings; none is verified in this file and no live run evidence is claimed here
+cutover condition: satisfied by the recorded manual default-branch alpha pilot run and findings-only issue above; the legacy Docker publish fixable HIGH/CRITICAL vulnerability gate was removed in the same change with no recorded risk exceptions, no ad-hoc release or deploy integration change, and with existing exact-digest secret scanning, immutable promotion, Swarm dispatch, KChat notification, and other CI gates unchanged
 ```
 
 ## Release, publish, signing, and secrets

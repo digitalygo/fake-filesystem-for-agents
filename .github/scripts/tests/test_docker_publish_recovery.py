@@ -251,7 +251,7 @@ class TestWorkflowTrustBoundaries(unittest.TestCase):
         build_scan = self.text.split("\n  build-scan:", 1)[1].split("\n  promote:", 1)[0]
         for name in (
             "Install checksum-verified Trivy in job scratch",
-            "Scan exact pushed digest for vulnerabilities and secrets",
+            "Scan exact pushed digest for secrets in image layers and config",
             "Write evidence artifact",
             "Upload evidence artifact",
         ):

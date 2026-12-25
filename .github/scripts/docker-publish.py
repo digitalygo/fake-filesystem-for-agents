@@ -3,8 +3,8 @@
 
 Complete-set publication gate for the api/migrate/converter release unit.
 Builds push by digest, crane verifies the exact single-platform remote
-digest and container version, Trivy scans gate promotion, and crane tags
-promote verified images without rebuilding.
+digest and container version, Trivy secret scans gate promotion, and crane
+tags promote verified images without rebuilding.
 
 Stdlib only. Fail-closed: any validation, registry, or promotion anomaly
 raises DockerPublishError and exits non-zero.
@@ -826,17 +826,14 @@ def _prepare_dockerfile_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def _evaluate_scans_command(args: argparse.Namespace) -> int:
+def _evaluate_secret_scan_command(args: argparse.Namespace) -> int:
     try:
-        result = scan_helper.evaluate_scan_gate(
+        result = scan_helper.evaluate_secret_scan(
             reference=args.reference,
-            vuln_report_path=args.vuln_report,
             secret_report_path=args.secret_report,
-            vuln_exit_code=args.vuln_exit,
             secret_exit_code=args.secret_exit,
             component=args.component,
             platform=args.platform,
-            vuln_log_path=getattr(args, "vuln_log", None),
             secret_log_path=getattr(args, "secret_log", None),
         )
     except (scan_helper.ScanValidationError, ValueError) as exc:
@@ -929,7 +926,7 @@ def _alias_eligibility_command(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="docker-publish.py", description="Docker publish scan gate helper")
+    parser = argparse.ArgumentParser(prog="docker-publish.py", description="Docker publish helper")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     digest = subparsers.add_parser("verify-digest", help="Validate and verify a pushed by digest build")
@@ -993,17 +990,14 @@ def build_parser() -> argparse.ArgumentParser:
     prepare.add_argument("--output", required=True)
     prepare.set_defaults(handler=_prepare_dockerfile_command)
 
-    scans = subparsers.add_parser("evaluate-scans", help="Evaluate exact-digest vulnerability and secret scans")
+    scans = subparsers.add_parser("evaluate-secret-scan", help="Evaluate exact-digest secret scan")
     scans.add_argument("--reference", required=True)
     scans.add_argument("--component", default=None)
     scans.add_argument("--platform", default=PLATFORM)
-    scans.add_argument("--vuln-report", required=True)
-    scans.add_argument("--vuln-exit", required=True, type=int)
-    scans.add_argument("--vuln-log", default=None)
     scans.add_argument("--secret-report", required=True)
     scans.add_argument("--secret-exit", required=True, type=int)
     scans.add_argument("--secret-log", default=None)
-    scans.set_defaults(handler=_evaluate_scans_command)
+    scans.set_defaults(handler=_evaluate_secret_scan_command)
 
     alias = subparsers.add_parser("alias-eligibility", help="Decide whether a release may move its channel alias")
     alias.add_argument("--release-tag", required=True)
