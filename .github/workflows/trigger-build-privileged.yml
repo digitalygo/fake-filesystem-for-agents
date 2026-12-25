@@ -1,0 +1,236 @@
+name: Execute release trigger
+
+on:
+  workflow_run:
+    workflows: ["Trigger new release and build"]
+    types: [completed]
+    branches: [dev, alpha, beta, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trigger-release-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  trigger-release:
+    name: Trigger Release via Commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - name: Preflight hosted runner prerequisites
+        id: preflight
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+          EVENT_NAME: ${{ github.event_name }}
+          FAMILY: ${{ runner.environment }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          [[ "${REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Trigger requires canonical repository digitalygo/fake-filesystem-for-agents'; exit 1; }
+          [[ "${REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Trigger requires the canonical repository id'; exit 1; }
+          [[ "${VISIBILITY}/${REPOSITORY_PRIVATE}" == "public/false" ]] || { echo '::error::Trigger requires the public repository'; exit 1; }
+          [[ "${EVENT_NAME}" == "workflow_run" ]] || { echo '::error::Trigger supports only workflow_run events'; exit 1; }
+          [[ "${FAMILY}" == "github-hosted" ]] || { echo '::error::Trigger requires compatible GitHub-hosted runners'; exit 1; }
+          [[ "${RUNNER_OS}" == "Linux" && "${RUNNER_ARCH}" == "X64" && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || { echo '::error::Trigger requires a Linux X64 runner'; exit 1; }
+          [[ "${EUID}" -ne 0 ]] || { echo '::error::Trigger requires a non-root runner user'; exit 1; }
+          for tool in bash curl git ln mkdir mktemp mv readlink rm sha256sum tar uname; do
+            command -v "${tool}" >/dev/null 2>&1 || { echo "::error::Trigger missing host prerequisite: ${tool}"; exit 1; }
+          done
+          git --version
+          [[ -s /etc/ssl/certs/ca-certificates.crt ]] || { echo '::error::Trigger requires trusted system TLS certificates'; exit 1; }
+
+      - name: Verify trusted trigger request
+        id: guard
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          UPSTREAM_NAME: ${{ github.event.workflow_run.name }}
+          UPSTREAM_PATH: ${{ github.event.workflow_run.path }}
+          UPSTREAM_EVENT: ${{ github.event.workflow_run.event }}
+          UPSTREAM_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          UPSTREAM_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          UPSTREAM_REPOSITORY_ID: ${{ github.event.workflow_run.head_repository.id }}
+          UPSTREAM_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          UPSTREAM_SHA: ${{ github.event.workflow_run.head_sha }}
+          UPSTREAM_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          [[ "${REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Trigger requires canonical repository digitalygo/fake-filesystem-for-agents'; exit 1; }
+          [[ "${REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Trigger requires the canonical repository id'; exit 1; }
+          [[ "${DEFAULT_BRANCH}" == "alpha" ]] || { echo '::error::Trigger requires trusted default branch alpha'; exit 1; }
+          [[ "${REF_TYPE}" == "branch" && "${REF}" == "refs/heads/alpha" ]] || { echo '::error::Trigger requires the trusted default alpha workflow ref'; exit 1; }
+          [[ "${WORKFLOW_NAME}" == "Execute release trigger" ]] || { echo '::error::Trigger is running from an unexpected workflow definition'; exit 1; }
+          [[ "${WORKFLOW_REF}" == "digitalygo/fake-filesystem-for-agents/.github/workflows/trigger-build-privileged.yml@refs/heads/alpha" ]] || { echo '::error::Trigger requires the trusted default alpha trigger workflow source'; exit 1; }
+          [[ "${WORKFLOW_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Trigger requires exact github.workflow_sha commit'; exit 1; }
+          [[ "${UPSTREAM_NAME}" == "Trigger new release and build" ]] || { echo '::error::Trigger requires upstream Trigger new release and build workflow'; exit 1; }
+          [[ "${UPSTREAM_CONCLUSION}" == "success" ]] || { echo '::error::Trigger requires a successful upstream request'; exit 1; }
+          [[ "${UPSTREAM_REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Trigger requires canonical upstream source repository'; exit 1; }
+          [[ "${UPSTREAM_REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Trigger requires the canonical upstream source repository id'; exit 1; }
+          case "${UPSTREAM_BRANCH}" in
+            dev|alpha|beta|main) ;;
+            *) echo '::error::Trigger requires an allowed releasing branch (dev, alpha, beta, main)'; exit 1 ;;
+          esac
+          case "${UPSTREAM_PATH}" in
+            ".github/workflows/trigger-build.yml"|".github/workflows/trigger-build.yml@${UPSTREAM_BRANCH}"|".github/workflows/trigger-build.yml@refs/heads/${UPSTREAM_BRANCH}") ;;
+            *) echo '::error::Trigger requires upstream workflow path .github/workflows/trigger-build.yml'; exit 1 ;;
+          esac
+          [[ "${UPSTREAM_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Trigger requires exact upstream commit SHA'; exit 1; }
+          if [[ -v UPSTREAM_RUN_ID ]]; then
+            [[ "${UPSTREAM_RUN_ID}" =~ ^[1-9][0-9]{0,19}$ ]] || { echo '::error::Trigger requires exact upstream request run id'; exit 1; }
+          fi
+          case "${UPSTREAM_EVENT}" in
+            workflow_dispatch)
+              target_branch="${UPSTREAM_BRANCH}"
+              target_ref="${UPSTREAM_SHA}"
+              ;;
+            repository_dispatch)
+              [[ "${UPSTREAM_BRANCH}" == "alpha" ]] || { echo '::error::repository_dispatch trigger requires trusted default branch alpha'; exit 1; }
+              target_branch="main"
+              target_ref="main"
+              ;;
+            *)
+              echo '::error::Trigger supports only manual and content-update dispatch events'
+              exit 1
+              ;;
+          esac
+          printf 'upstream_event=%s\n' "${UPSTREAM_EVENT}" >> "${GITHUB_OUTPUT}"
+          printf 'upstream_branch=%s\n' "${UPSTREAM_BRANCH}" >> "${GITHUB_OUTPUT}"
+          printf 'upstream_sha=%s\n' "${UPSTREAM_SHA}" >> "${GITHUB_OUTPUT}"
+          printf 'upstream_run_id=%s\n' "${UPSTREAM_RUN_ID:-}" >> "${GITHUB_OUTPUT}"
+          printf 'target_branch=%s\n' "${target_branch}" >> "${GITHUB_OUTPUT}"
+          printf 'target_ref=%s\n' "${target_ref}" >> "${GITHUB_OUTPUT}"
+
+      - name: Require release token
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${RELEASE_TOKEN:-}" ]]; then
+            echo "::error::RELEASE_TOKEN is required to push through branch protection"
+            exit 1
+          fi
+
+      - name: Check out target branch as data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.guard.outputs.target_ref }}
+          path: target-source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out trusted workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .trusted-automation
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify trusted workflow source and target checkout
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          UPSTREAM_EVENT: ${{ steps.guard.outputs.upstream_event }}
+          UPSTREAM_BRANCH: ${{ steps.guard.outputs.upstream_branch }}
+          UPSTREAM_SHA: ${{ steps.guard.outputs.upstream_sha }}
+          TARGET_BRANCH: ${{ steps.guard.outputs.target_branch }}
+          TARGET_REF: ${{ steps.guard.outputs.target_ref }}
+        run: |
+          set -euo pipefail
+          [[ -f .trusted-automation/.github/scripts/trigger_build.py && ! -L .trusted-automation/.github/scripts/trigger_build.py ]] || { echo '::error::Trigger requires trusted .trusted-automation/.github/scripts/trigger_build.py'; exit 1; }
+          [[ -f .trusted-automation/.github/actions/setup-python/action.yml && ! -L .trusted-automation/.github/actions/setup-python/action.yml ]] || { echo '::error::Trigger requires trusted .trusted-automation/.github/actions/setup-python/action.yml'; exit 1; }
+          [[ -f .trusted-automation/.github/actions/setup-python/setup-python.sh && ! -L .trusted-automation/.github/actions/setup-python/setup-python.sh ]] || { echo '::error::Trigger requires trusted .trusted-automation/.github/actions/setup-python/setup-python.sh'; exit 1; }
+          actual_trusted="$(git -C .trusted-automation rev-parse HEAD)"
+          [[ "${actual_trusted}" == "${WORKFLOW_SHA}" ]] || { echo "::error::trusted workflow source ${actual_trusted} does not match workflow commit ${WORKFLOW_SHA}"; exit 1; }
+          [[ "$(git -C target-source rev-parse --is-shallow-repository)" == "false" ]] || { echo '::error::target checkout requires complete history'; exit 1; }
+          [[ -z "$(git -C target-source status --porcelain)" ]] || { echo '::error::target checkout has unexpected local changes'; exit 1; }
+          git -C target-source fetch --no-tags origin refs/heads/alpha:refs/remotes/origin/alpha || { echo '::error::failed to fetch default branch alpha'; exit 1; }
+          git -C target-source cat-file -e "${WORKFLOW_SHA}^{commit}" || { echo '::error::trusted workflow commit is missing from repository history'; exit 1; }
+          git -C target-source merge-base --is-ancestor "${WORKFLOW_SHA}" refs/remotes/origin/alpha || { echo '::error::trusted workflow commit is not reachable from default branch alpha'; exit 1; }
+          if [[ "${UPSTREAM_EVENT}" == "workflow_dispatch" ]]; then
+            [[ "$(git -C target-source rev-parse HEAD)" == "${UPSTREAM_SHA}" ]] || { echo "::error::target checkout does not match upstream commit ${UPSTREAM_SHA}"; exit 1; }
+            git -C target-source fetch --no-tags origin "refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}" || { echo '::error::failed to fetch target branch'; exit 1; }
+            git -C target-source merge-base --is-ancestor "${UPSTREAM_SHA}" "refs/remotes/origin/${TARGET_BRANCH}" || { echo "::error::upstream commit ${UPSTREAM_SHA} is not reachable from branch ${TARGET_BRANCH}"; exit 1; }
+          else
+            [[ "${UPSTREAM_BRANCH}" == "alpha" ]] || { echo '::error::repository_dispatch trigger requires trusted default branch alpha'; exit 1; }
+            [[ "${TARGET_BRANCH}" == "main" && "${TARGET_REF}" == "main" ]] || { echo '::error::content-update trigger requires main target'; exit 1; }
+            git -C target-source merge-base --is-ancestor "${UPSTREAM_SHA}" refs/remotes/origin/alpha || { echo "::error::upstream commit ${UPSTREAM_SHA} is not reachable from default branch alpha"; exit 1; }
+            git -C target-source fetch --no-tags origin "refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}" || { echo '::error::failed to fetch target branch'; exit 1; }
+            git -C target-source merge-base --is-ancestor "$(git -C target-source rev-parse HEAD)" "refs/remotes/origin/${TARGET_BRANCH}" || { echo '::error::target checkout is not reachable from main'; exit 1; }
+          fi
+
+      - name: Set up Python
+        id: setup-python
+        uses: ./.trusted-automation/.github/actions/setup-python
+        env:
+          AGENT_TOOLSDIRECTORY: ${{ runner.temp }}/trigger-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          toolcache-root: ${{ runner.temp }}/trigger-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+          python-version: '3.13.12'
+          architecture: x64
+          check-latest: false
+          update-environment: 'true'
+
+      - name: Verify Python 3.13.12 runtime
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+          EXPECTED_PYTHON_ROOT: ${{ runner.temp }}/trigger-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import os
+          import ssl
+          import sys
+          from pathlib import Path
+
+          setup_python_path = os.environ.get("PYTHON_PATH", "")
+          expected_python_root = os.environ.get("EXPECTED_PYTHON_ROOT", "")
+          if not setup_python_path or not expected_python_root:
+              raise SystemExit("::error::setup-python python-path and expected job-scoped Python root are required")
+          setup_path = Path(setup_python_path)
+          expected_root_path = Path(expected_python_root)
+          selected_path = Path(sys.executable)
+          if not setup_path.is_absolute() or not expected_root_path.is_absolute() or not selected_path.is_absolute():
+              raise SystemExit("::error::Python runtime paths must be absolute")
+          try:
+              resolved_expected_root = expected_root_path.resolve(strict=True)
+              resolved_setup = setup_path.resolve(strict=True)
+              resolved_selected = selected_path.resolve(strict=True)
+          except OSError as error:
+              raise SystemExit(f"::error::Selected Python runtime cannot be resolved: {error}") from error
+          if not resolved_setup.is_relative_to(resolved_expected_root):
+              raise SystemExit("::error::setup-python python-path escapes the expected job-scoped Python root")
+          if not resolved_selected.is_relative_to(resolved_expected_root):
+              raise SystemExit("::error::Selected Python executable is outside the expected job-scoped Python root")
+          if resolved_selected != resolved_setup:
+              raise SystemExit(f"::error::Selected Python executable {resolved_selected} does not match setup-python python-path {resolved_setup}")
+          assert sys.version_info[:3] == (3, 13, 12), sys.version
+          assert ssl.create_default_context().get_ca_certs()
+          print("Python 3.13.12 ready")
+          PY
+
+      - name: Push empty trigger commit
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          TRIGGER_EVENT_NAME: ${{ steps.guard.outputs.upstream_event }}
+          TRIGGER_REF: "refs/heads/${{ steps.guard.outputs.upstream_branch }}"
+          TRIGGER_REF_NAME: ${{ steps.guard.outputs.upstream_branch }}
+          TRIGGER_SOURCE_SHA: ${{ steps.guard.outputs.upstream_sha }}
+          TRIGGER_REQUEST_RUN_ID: ${{ steps.guard.outputs.upstream_run_id }}
+          TRIGGER_TARGET_BRANCH: ${{ steps.guard.outputs.target_branch }}
+          TRIGGER_TARGET_REF: ${{ steps.guard.outputs.target_ref }}
+          TRIGGER_WORKSPACE: ${{ github.workspace }}/target-source
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -I -B .trusted-automation/.github/scripts/trigger_build.py

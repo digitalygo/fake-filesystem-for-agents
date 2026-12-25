@@ -1,0 +1,1810 @@
+name: Docker publish privileged
+
+on:
+  workflow_run:
+    workflows: ["Docker publish"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  BUILDX_VERSION: v0.39.1
+  BUILDX_ASSET_NAME: buildx-v0.39.1.linux-amd64
+  BUILDX_LINUX_AMD64_SHA256: 903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
+  TRIVY_VERSION: v0.69.3
+  TRIVY_LINUX_AMD64_SHA256: 1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75
+  CRANE_VERSION: v0.22.1
+  CRANE_LINUX_AMD64_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+
+concurrency:
+  group: docker-publish-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      channel: ${{ steps.resolve.outputs.channel }}
+      branch: ${{ steps.resolve.outputs.branch }}
+      image_base: ${{ steps.resolve.outputs.image_base }}
+      version: ${{ steps.resolve.outputs.version }}
+      sha: ${{ steps.release_identity.outputs.sha }}
+      short_sha: ${{ steps.release_identity.outputs.short_sha }}
+    steps:
+      - name: Preflight hosted runner and release prerequisites
+        id: preflight
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          FAMILY: ${{ runner.environment }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          [[ "${REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Docker publish requires canonical repository digitalygo/fake-filesystem-for-agents'; exit 1; }
+          [[ "${REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Docker publish requires the canonical repository id'; exit 1; }
+          [[ "${VISIBILITY}/${REPOSITORY_PRIVATE}" == "public/false" ]] || { echo '::error::Docker publish requires the public repository'; exit 1; }
+          [[ "${DEFAULT_BRANCH}" == "alpha" ]] || { echo '::error::Docker publish requires trusted default branch alpha'; exit 1; }
+          [[ "${REF_TYPE}" == "branch" && "${REF}" == "refs/heads/alpha" ]] || { echo '::error::Docker publish requires the trusted default alpha workflow ref'; exit 1; }
+          [[ "${EVENT_NAME}" == "workflow_run" ]] || { echo '::error::Docker publish supports only workflow_run events'; exit 1; }
+          [[ "${WORKFLOW_NAME}" == "Docker publish privileged" ]] || { echo '::error::Docker publish is running from an unexpected workflow definition'; exit 1; }
+          [[ "${WORKFLOW_REF}" == "digitalygo/fake-filesystem-for-agents/.github/workflows/docker-publish-privileged.yml@refs/heads/alpha" ]] || { echo '::error::Docker publish requires the trusted default alpha privileged workflow source'; exit 1; }
+          [[ "${WORKFLOW_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Docker publish requires exact github.workflow_sha commit'; exit 1; }
+          [[ "${FAMILY}" == "github-hosted" ]] || { echo '::error::Docker publish requires compatible GitHub-hosted runners'; exit 1; }
+          [[ "${RUNNER_OS}" == "Linux" && "${RUNNER_ARCH}" == "X64" && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || { echo '::error::Docker publish requires a Linux X64 runner'; exit 1; }
+          [[ "${EUID}" -ne 0 ]] || { echo '::error::Docker publish requires a non-root runner user'; exit 1; }
+          for tool in bash curl gh git grep ln mkdir mktemp mv readlink rm sha256sum tar uname; do
+            command -v "${tool}" >/dev/null 2>&1 || { echo "::error::Docker publish missing host prerequisite: ${tool}"; exit 1; }
+          done
+          git --version || { echo '::error::Docker publish requires working git'; exit 1; }
+          gh --version || { echo '::error::Docker publish requires working gh'; exit 1; }
+          [[ -s /etc/ssl/certs/ca-certificates.crt ]] || { echo '::error::Docker publish requires trusted system TLS certificates'; exit 1; }
+
+      - name: Verify trusted Docker publish request
+        id: guard
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          UPSTREAM_RUN_ID: ${{ github.event.workflow_run.id }}
+          UPSTREAM_WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          UPSTREAM_NAME: ${{ github.event.workflow_run.name }}
+          UPSTREAM_PATH: ${{ github.event.workflow_run.path }}
+          UPSTREAM_EVENT: ${{ github.event.workflow_run.event }}
+          UPSTREAM_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          UPSTREAM_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          UPSTREAM_REPOSITORY_ID: ${{ github.event.workflow_run.head_repository.id }}
+          UPSTREAM_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          UPSTREAM_SHA: ${{ github.event.workflow_run.head_sha }}
+          UPSTREAM_DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+        run: |
+          set -euo pipefail
+          [[ "${REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Docker publish requires canonical repository digitalygo/fake-filesystem-for-agents'; exit 1; }
+          [[ "${REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Docker publish requires the canonical repository id'; exit 1; }
+          [[ "${UPSTREAM_WORKFLOW_ID}" == "337255950" ]] || { echo '::error::Docker publish requires the canonical upstream Docker publish workflow id'; exit 1; }
+          [[ "${UPSTREAM_NAME}" == "Docker publish" ]] || { echo '::error::Docker publish requires upstream Docker publish workflow'; exit 1; }
+          [[ "${UPSTREAM_CONCLUSION}" == "success" ]] || { echo '::error::Docker publish requires a successful upstream request'; exit 1; }
+          [[ "${UPSTREAM_REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Docker publish requires canonical upstream source repository'; exit 1; }
+          [[ "${UPSTREAM_REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Docker publish requires the canonical upstream source repository id'; exit 1; }
+          [[ "${UPSTREAM_RUN_ID}" =~ ^[1-9][0-9]*$ ]] || { echo '::error::Docker publish requires an exact upstream workflow run id'; exit 1; }
+          [[ "${UPSTREAM_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Docker publish requires exact upstream request commit SHA'; exit 1; }
+          case "${UPSTREAM_EVENT}" in
+            release|workflow_dispatch) ;;
+            *) echo "::error::Docker publish supports only release and workflow_dispatch requests, got '${UPSTREAM_EVENT}'"; exit 1 ;;
+          esac
+          [[ -n "${UPSTREAM_DISPLAY_TITLE}" && "${#UPSTREAM_DISPLAY_TITLE}" -le 255 ]] || { echo '::error::Docker publish requires a bounded upstream request display title'; exit 1; }
+          display_re='^(release|workflow_dispatch) (v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|dev)\.[1-9][0-9]*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)( ([0-9a-f]{40}))?$'
+          [[ "${UPSTREAM_DISPLAY_TITLE}" =~ ${display_re} ]] || { echo '::error::Docker publish upstream request display title is not a bounded canonical request coordinate'; exit 1; }
+          read -r title_event release_tag title_sha _extra <<< "${UPSTREAM_DISPLAY_TITLE}"
+          [[ "${title_event}" == "${UPSTREAM_EVENT}" ]] || { echo '::error::Docker publish upstream display title event does not match the upstream request event'; exit 1; }
+          title_sha="${title_sha:-}"
+          event_release_tag=""
+          if [[ "${UPSTREAM_EVENT}" == "release" ]]; then
+            [[ -n "${title_sha}" ]] || { echo '::error::Docker publish release request display title requires the original release commit SHA'; exit 1; }
+            [[ "${title_sha}" == "${UPSTREAM_SHA}" ]] || { echo '::error::Docker publish release request display title SHA does not match upstream head commit'; exit 1; }
+            [[ "${UPSTREAM_BRANCH}" == "${release_tag}" ]] || { echo '::error::Docker publish release request head branch does not match the published release tag'; exit 1; }
+            event_release_tag="${release_tag}"
+            case "${UPSTREAM_PATH}" in
+              ".github/workflows/docker-publish.yml"|".github/workflows/docker-publish.yml@${UPSTREAM_BRANCH}"|".github/workflows/docker-publish.yml@refs/tags/${UPSTREAM_BRANCH}") ;;
+              *) echo '::error::Docker publish requires upstream workflow path .github/workflows/docker-publish.yml'; exit 1 ;;
+            esac
+          else
+            if [[ -n "${title_sha}" ]]; then
+              [[ "${title_sha}" == "${UPSTREAM_SHA}" ]] || { echo '::error::Docker publish manual request display title SHA does not match upstream head commit'; exit 1; }
+            fi
+            [[ "${UPSTREAM_BRANCH}" =~ ^[A-Za-z0-9._+/-]{1,200}$ ]] || { echo '::error::Docker publish manual request branch is malformed'; exit 1; }
+            case "${UPSTREAM_BRANCH}" in
+              /*|*/|*..*|*//*) echo '::error::Docker publish manual request branch is malformed'; exit 1 ;;
+            esac
+            case "${UPSTREAM_PATH}" in
+              ".github/workflows/docker-publish.yml"|".github/workflows/docker-publish.yml@${UPSTREAM_BRANCH}"|".github/workflows/docker-publish.yml@refs/heads/${UPSTREAM_BRANCH}") ;;
+              *) echo '::error::Docker publish requires upstream workflow path .github/workflows/docker-publish.yml'; exit 1 ;;
+            esac
+          fi
+          printf 'event=%s\n' "${title_event}" >> "${GITHUB_OUTPUT}"
+          printf 'tag=%s\n' "${release_tag}" >> "${GITHUB_OUTPUT}"
+          printf 'event_sha=%s\n' "${title_sha}" >> "${GITHUB_OUTPUT}"
+          printf 'event_release_tag=%s\n' "${event_release_tag}" >> "${GITHUB_OUTPUT}"
+          printf 'upstream_sha=%s\n' "${UPSTREAM_SHA}" >> "${GITHUB_OUTPUT}"
+          printf 'upstream_branch=%s\n' "${UPSTREAM_BRANCH}" >> "${GITHUB_OUTPUT}"
+          printf 'run_id=%s\n' "${UPSTREAM_RUN_ID}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check out trusted workflow automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .trusted-automation
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify trusted workflow source
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ -d .trusted-automation && ! -L .trusted-automation ]] || { echo '::error::Docker publish requires trusted .trusted-automation checkout'; exit 1; }
+          trusted_root="$(readlink -f .trusted-automation)"
+          [[ -n "${trusted_root}" && "${trusted_root}" != "/" ]] || { echo '::error::Docker publish trusted workflow checkout cannot be resolved'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker-publish.py && ! -L .trusted-automation/.github/scripts/docker-publish.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker-publish.py'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker_publish_build.py && ! -L .trusted-automation/.github/scripts/docker_publish_build.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker_publish_build.py'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker_publish_request.py && ! -L .trusted-automation/.github/scripts/docker_publish_request.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker_publish_request.py'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker_publish_scan.py && ! -L .trusted-automation/.github/scripts/docker_publish_scan.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker_publish_scan.py'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker_publish_version.py && ! -L .trusted-automation/.github/scripts/docker_publish_version.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker_publish_version.py'; exit 1; }
+          [[ -f .trusted-automation/.github/actions/setup-python/action.yml && ! -L .trusted-automation/.github/actions/setup-python/action.yml ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/actions/setup-python/action.yml'; exit 1; }
+          [[ -f .trusted-automation/.github/actions/setup-python/setup-python.sh && ! -L .trusted-automation/.github/actions/setup-python/setup-python.sh ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/actions/setup-python/setup-python.sh'; exit 1; }
+          for helper in \
+            .trusted-automation/.github/scripts/docker-publish.py \
+            .trusted-automation/.github/scripts/docker_publish_build.py \
+            .trusted-automation/.github/scripts/docker_publish_request.py \
+            .trusted-automation/.github/scripts/docker_publish_scan.py \
+            .trusted-automation/.github/scripts/docker_publish_version.py \
+            .trusted-automation/.github/actions/setup-python/action.yml \
+            .trusted-automation/.github/actions/setup-python/setup-python.sh; do
+            resolved_helper="$(readlink -f "${helper}")"
+            [[ "${resolved_helper}" == "${trusted_root}/"* ]] || { echo "::error::Docker publish trusted helper ${helper} resolves outside the trusted workflow checkout"; exit 1; }
+          done
+          actual_trusted="$(git -C .trusted-automation rev-parse HEAD)"
+          [[ "${actual_trusted}" == "${WORKFLOW_SHA}" ]] || { echo "::error::trusted workflow source ${actual_trusted} does not match workflow commit ${WORKFLOW_SHA}"; exit 1; }
+
+      - name: Set up Python
+        id: setup-python
+        uses: ./.trusted-automation/.github/actions/setup-python
+        env:
+          AGENT_TOOLSDIRECTORY: ${{ runner.temp }}/docker-publish-validate-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          toolcache-root: ${{ runner.temp }}/docker-publish-validate-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+          python-version: '3.13.12'
+          architecture: x64
+          check-latest: false
+          update-environment: 'true'
+
+      - name: Verify Python 3.13.12 runtime
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+          EXPECTED_PYTHON_ROOT: ${{ runner.temp }}/docker-publish-validate-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import os
+          import ssl
+          import sys
+          from pathlib import Path
+
+          setup_python_path = os.environ.get("PYTHON_PATH", "")
+          expected_python_root = os.environ.get("EXPECTED_PYTHON_ROOT", "")
+          if not setup_python_path or not expected_python_root:
+              raise SystemExit("::error::setup-python python-path and expected job-scoped Python root are required")
+          setup_path = Path(setup_python_path)
+          expected_root_path = Path(expected_python_root)
+          selected_path = Path(sys.executable)
+          if not setup_path.is_absolute() or not expected_root_path.is_absolute() or not selected_path.is_absolute():
+              raise SystemExit("::error::Python runtime paths must be absolute")
+          try:
+              resolved_expected_root = expected_root_path.resolve(strict=True)
+              resolved_setup = setup_path.resolve(strict=True)
+              resolved_selected = selected_path.resolve(strict=True)
+          except OSError as error:
+              raise SystemExit(f"::error::Selected Python runtime cannot be resolved: {error}") from error
+          if not resolved_setup.is_relative_to(resolved_expected_root):
+              raise SystemExit("::error::setup-python python-path escapes the expected job-scoped Python root")
+          if not resolved_selected.is_relative_to(resolved_expected_root):
+              raise SystemExit("::error::Selected Python executable is outside the expected job-scoped Python root")
+          if resolved_selected != resolved_setup:
+              raise SystemExit(f"::error::Selected Python executable {resolved_selected} does not match setup-python python-path {resolved_setup}")
+          assert sys.version_info[:3] == (3, 13, 12), sys.version
+          assert ssl.create_default_context().get_ca_certs()
+          print("Python 3.13.12 ready")
+          PY
+
+      - name: Verify upstream request run metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_RUN_ID: ${{ steps.guard.outputs.run_id }}
+          EXPECTED_EVENT: ${{ steps.guard.outputs.event }}
+          EXPECTED_TAG: ${{ steps.guard.outputs.tag }}
+          EXPECTED_EVENT_SHA: ${{ steps.guard.outputs.event_sha }}
+          EXPECTED_UPSTREAM_SHA: ${{ steps.guard.outputs.upstream_sha }}
+          EXPECTED_BRANCH: ${{ steps.guard.outputs.upstream_branch }}
+        run: |
+          set -euo pipefail
+          run_file="$(mktemp "$RUNNER_TEMP/upstream-run.XXXXXXXX.json")"
+          if ! gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${EXPECTED_RUN_ID}" > "${run_file}"; then
+            echo "::error::Failed to read upstream Docker publish request run ${EXPECTED_RUN_ID}"
+            rm -f "${run_file}"
+            exit 1
+          fi
+          python3 .trusted-automation/.github/scripts/docker-publish.py verify-request-run \
+            --run-json "${run_file}" \
+            --expected-run-id "${EXPECTED_RUN_ID}" \
+            --expected-event "${EXPECTED_EVENT}" \
+            --expected-tag "${EXPECTED_TAG}" \
+            --expected-event-sha "${EXPECTED_EVENT_SHA}" \
+            --expected-upstream-sha "${EXPECTED_UPSTREAM_SHA}" \
+            --expected-branch "${EXPECTED_BRANCH}"
+          rm -f "${run_file}"
+
+      - name: Resolve release coordinates
+        id: resolve
+        env:
+          RELEASE_TAG: ${{ steps.guard.outputs.tag }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ steps.guard.outputs.event }}
+        run: |
+          set -euo pipefail
+          case "${EVENT_NAME}" in
+            release|workflow_dispatch) ;;
+            *)
+              echo "::error::Unsupported Docker publish event '${EVENT_NAME}'"
+              exit 1
+              ;;
+          esac
+          if [ -z "${RELEASE_TAG:-}" ]; then
+            echo "::error::Release tag is missing"
+            exit 1
+          fi
+          python3 .trusted-automation/.github/scripts/docker-publish.py resolve-release \
+            --release-tag "${RELEASE_TAG}" \
+            --repository "${REPOSITORY}" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Check out exact release tag for validation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ format('refs/tags/{0}', steps.resolve.outputs.tag) }}
+          path: release-source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag and branch reachability
+        id: verify
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          BRANCH: ${{ steps.resolve.outputs.branch }}
+          EVENT_NAME: ${{ steps.guard.outputs.event }}
+          EVENT_SHA: ${{ steps.guard.outputs.event_sha }}
+        run: |
+          set -euo pipefail
+          cd release-source
+          if ! sha="$(git rev-parse --verify --quiet 'HEAD^{commit}')"; then
+            echo "::error::Checked-out release ref does not resolve to a commit"
+            exit 1
+          fi
+          if ! tag_sha="$(git rev-parse --verify --quiet "refs/tags/${RELEASE_TAG}^{commit}")"; then
+            echo "::error::Release tag 'refs/tags/${RELEASE_TAG}' was not found or does not resolve to a commit"
+            exit 1
+          fi
+          if [ "${sha}" != "${tag_sha}" ]; then
+            echo "::error::Checked-out commit ${sha} does not match refs/tags/${RELEASE_TAG} (${tag_sha})"
+            exit 1
+          fi
+          if [ "${EVENT_NAME}" = "release" ] && [ "${EVENT_SHA}" != "${sha}" ]; then
+            echo "::error::Release event commit ${EVENT_SHA} does not match release tag commit ${sha}"
+            exit 1
+          fi
+          if ! git show-ref --verify --quiet "refs/remotes/origin/${BRANCH}"; then
+            echo "::error::Release branch '${BRANCH}' was not found in the repository"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "${sha}" "refs/remotes/origin/${BRANCH}"; then
+            echo "::error::Release tag commit ${sha} is not reachable from release branch '${BRANCH}'"
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::Release tag checkout has unexpected local changes"
+            exit 1
+          fi
+          printf 'sha=%s\n' "${sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify published GitHub release for channel and original release commit
+        id: release_identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          CHANNEL: ${{ steps.resolve.outputs.channel }}
+          EXPECTED_SHA: ${{ steps.verify.outputs.sha }}
+          EVENT_NAME: ${{ steps.guard.outputs.event }}
+          EVENT_RELEASE_TAG: ${{ steps.guard.outputs.event_release_tag }}
+        run: |
+          set -euo pipefail
+          release_file="$(mktemp "$RUNNER_TEMP/release.XXXXXXXX.json")"
+          if ! gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" \
+            --jq '{tag_name: .tag_name, id: .id, draft: .draft, prerelease: .prerelease, published_at: .published_at, target_commitish: .target_commitish}' > "${release_file}"; then
+            echo "::error::Failed to read published GitHub release ${RELEASE_TAG}"
+            exit 1
+          fi
+          python3 .trusted-automation/.github/scripts/docker-publish.py verify-release \
+            --release-json "${release_file}" \
+            --release-tag "${RELEASE_TAG}" \
+            --channel "${CHANNEL}" \
+            --expected-sha "${EXPECTED_SHA}" \
+            --event-name "${EVENT_NAME}" \
+            --event-release-tag "${EVENT_RELEASE_TAG:-}"
+          [[ "${EXPECTED_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Verified published release identity did not resolve to an exact commit SHA'; exit 1; }
+          {
+            echo "sha=${EXPECTED_SHA}"
+            echo "short_sha=${EXPECTED_SHA:0:12}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Require production Dockerfile
+        run: |
+          set -euo pipefail
+          if [ ! -f release-source/Dockerfile ]; then
+            echo "::error::Required production Dockerfile not found at repository root of release: release-source/Dockerfile"
+            exit 1
+          fi
+          for target in api migrate converter; do
+            if ! grep -Eq "^FROM[[:space:]].*[[:space:]]AS[[:space:]]+${target}[[:space:]]*$" release-source/Dockerfile; then
+              echo "::error::Required Dockerfile target '${target}' not found in release-source/Dockerfile"
+              exit 1
+            fi
+          done
+
+  build-scan:
+    name: Build and scan (${{ matrix.component }})
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: api
+            target: api
+            context: release-source
+          - component: migrate
+            target: migrate
+            context: release-source
+          - component: converter
+            target: converter
+            context: release-source
+    env:
+      COMPONENT: ${{ matrix.component }}
+      TARGET: ${{ matrix.target }}
+      IMAGE: ${{ needs.validate.outputs.image_base }}-${{ matrix.component }}
+      RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      COMMIT_SHA: ${{ needs.validate.outputs.sha }}
+    steps:
+      - name: Preflight hosted runner and Docker build prerequisites
+        id: preflight
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          FAMILY: ${{ runner.environment }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          [[ "${REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Docker publish requires canonical repository digitalygo/fake-filesystem-for-agents'; exit 1; }
+          [[ "${REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Docker publish requires the canonical repository id'; exit 1; }
+          [[ "${VISIBILITY}/${REPOSITORY_PRIVATE}" == "public/false" ]] || { echo '::error::Docker publish requires the public repository'; exit 1; }
+          [[ "${DEFAULT_BRANCH}" == "alpha" ]] || { echo '::error::Docker publish requires trusted default branch alpha'; exit 1; }
+          [[ "${REF_TYPE}" == "branch" && "${REF}" == "refs/heads/alpha" ]] || { echo '::error::Docker publish requires the trusted default alpha workflow ref'; exit 1; }
+          [[ "${EVENT_NAME}" == "workflow_run" ]] || { echo '::error::Docker publish supports only workflow_run events'; exit 1; }
+          [[ "${WORKFLOW_NAME}" == "Docker publish privileged" ]] || { echo '::error::Docker publish is running from an unexpected workflow definition'; exit 1; }
+          [[ "${WORKFLOW_REF}" == "digitalygo/fake-filesystem-for-agents/.github/workflows/docker-publish-privileged.yml@refs/heads/alpha" ]] || { echo '::error::Docker publish requires the trusted default alpha privileged workflow source'; exit 1; }
+          [[ "${WORKFLOW_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Docker publish requires exact github.workflow_sha commit'; exit 1; }
+          [[ "${FAMILY}" == "github-hosted" ]] || { echo '::error::Docker publish requires compatible GitHub-hosted runners'; exit 1; }
+          [[ "${RUNNER_OS}" == "Linux" && "${RUNNER_ARCH}" == "X64" && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || { echo '::error::Docker publish requires a Linux X64 runner'; exit 1; }
+          [[ "${EUID}" -ne 0 ]] || { echo '::error::Docker publish requires a non-root runner user'; exit 1; }
+          for tool in bash cat chmod cp curl docker env git gzip ln mkdir mktemp mv readlink rm sha256sum tar uname; do
+            command -v "${tool}" >/dev/null 2>&1 || { echo "::error::Docker publish missing host prerequisite: ${tool}"; exit 1; }
+          done
+          git --version || { echo '::error::Docker publish requires working git'; exit 1; }
+          docker --version || { echo '::error::Docker publish requires Docker CLI'; exit 1; }
+          docker info >/dev/null || { echo '::error::Docker publish requires Docker daemon access'; exit 1; }
+          [[ -s /etc/ssl/certs/ca-certificates.crt ]] || { echo '::error::Docker publish requires trusted system TLS certificates'; exit 1; }
+
+      - name: Check out trusted workflow automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .trusted-automation
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify trusted workflow source
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ -d .trusted-automation && ! -L .trusted-automation ]] || { echo '::error::Docker publish requires trusted .trusted-automation checkout'; exit 1; }
+          trusted_root="$(readlink -f .trusted-automation)"
+          [[ -n "${trusted_root}" && "${trusted_root}" != "/" ]] || { echo '::error::Docker publish trusted workflow checkout cannot be resolved'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker-publish.py && ! -L .trusted-automation/.github/scripts/docker-publish.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker-publish.py'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker_publish_build.py && ! -L .trusted-automation/.github/scripts/docker_publish_build.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker_publish_build.py'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker_publish_request.py && ! -L .trusted-automation/.github/scripts/docker_publish_request.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker_publish_request.py'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker_publish_scan.py && ! -L .trusted-automation/.github/scripts/docker_publish_scan.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker_publish_scan.py'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker_publish_version.py && ! -L .trusted-automation/.github/scripts/docker_publish_version.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker_publish_version.py'; exit 1; }
+          [[ -f .trusted-automation/.github/actions/setup-python/action.yml && ! -L .trusted-automation/.github/actions/setup-python/action.yml ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/actions/setup-python/action.yml'; exit 1; }
+          [[ -f .trusted-automation/.github/actions/setup-python/setup-python.sh && ! -L .trusted-automation/.github/actions/setup-python/setup-python.sh ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/actions/setup-python/setup-python.sh'; exit 1; }
+          for helper in \
+            .trusted-automation/.github/scripts/docker-publish.py \
+            .trusted-automation/.github/scripts/docker_publish_build.py \
+            .trusted-automation/.github/scripts/docker_publish_request.py \
+            .trusted-automation/.github/scripts/docker_publish_scan.py \
+            .trusted-automation/.github/scripts/docker_publish_version.py \
+            .trusted-automation/.github/actions/setup-python/action.yml \
+            .trusted-automation/.github/actions/setup-python/setup-python.sh; do
+            resolved_helper="$(readlink -f "${helper}")"
+            [[ "${resolved_helper}" == "${trusted_root}/"* ]] || { echo "::error::Docker publish trusted helper ${helper} resolves outside the trusted workflow checkout"; exit 1; }
+          done
+          actual_trusted="$(git -C .trusted-automation rev-parse HEAD)"
+          [[ "${actual_trusted}" == "${WORKFLOW_SHA}" ]] || { echo "::error::trusted workflow source ${actual_trusted} does not match workflow commit ${WORKFLOW_SHA}"; exit 1; }
+
+      - name: Set up Python
+        id: setup-python
+        uses: ./.trusted-automation/.github/actions/setup-python
+        env:
+          AGENT_TOOLSDIRECTORY: ${{ runner.temp }}/docker-publish-scan-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          toolcache-root: ${{ runner.temp }}/docker-publish-scan-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+          python-version: '3.13.12'
+          architecture: x64
+          check-latest: false
+          update-environment: 'true'
+
+      - name: Verify Python 3.13.12 runtime
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+          EXPECTED_PYTHON_ROOT: ${{ runner.temp }}/docker-publish-scan-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import os
+          import ssl
+          import sys
+          from pathlib import Path
+
+          setup_python_path = os.environ.get("PYTHON_PATH", "")
+          expected_python_root = os.environ.get("EXPECTED_PYTHON_ROOT", "")
+          if not setup_python_path or not expected_python_root:
+              raise SystemExit("::error::setup-python python-path and expected job-scoped Python root are required")
+          setup_path = Path(setup_python_path)
+          expected_root_path = Path(expected_python_root)
+          selected_path = Path(sys.executable)
+          if not setup_path.is_absolute() or not expected_root_path.is_absolute() or not selected_path.is_absolute():
+              raise SystemExit("::error::Python runtime paths must be absolute")
+          try:
+              resolved_expected_root = expected_root_path.resolve(strict=True)
+              resolved_setup = setup_path.resolve(strict=True)
+              resolved_selected = selected_path.resolve(strict=True)
+          except OSError as error:
+              raise SystemExit(f"::error::Selected Python runtime cannot be resolved: {error}") from error
+          if not resolved_setup.is_relative_to(resolved_expected_root):
+              raise SystemExit("::error::setup-python python-path escapes the expected job-scoped Python root")
+          if not resolved_selected.is_relative_to(resolved_expected_root):
+              raise SystemExit("::error::Selected Python executable is outside the expected job-scoped Python root")
+          if resolved_selected != resolved_setup:
+              raise SystemExit(f"::error::Selected Python executable {resolved_selected} does not match setup-python python-path {resolved_setup}")
+          assert sys.version_info[:3] == (3, 13, 12), sys.version
+          assert ssl.create_default_context().get_ca_certs()
+          print("Python 3.13.12 ready")
+          PY
+
+      - name: Check out exact release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+          path: release-source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify product checkout matches release commit
+        env:
+          EXPECTED_SHA: ${{ needs.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$(git -C release-source rev-parse HEAD)" != "${EXPECTED_SHA}" ]; then
+            echo "::error::Product checkout does not resolve to the verified release commit ${EXPECTED_SHA}"
+            exit 1
+          fi
+          if [ -n "$(git -C release-source status --porcelain)" ]; then
+            echo "::error::Product checkout has unexpected local changes"
+            exit 1
+          fi
+
+      - name: Prepare bounded release Dockerfile
+        id: dockerfile
+        run: |
+          set -euo pipefail
+          python3 .trusted-automation/.github/scripts/docker-publish.py prepare-dockerfile \
+            --source release-source/Dockerfile \
+            --target "${TARGET}" \
+            --output ".trusted-automation/.compat/Dockerfile-${COMPONENT}"
+          echo "file=.trusted-automation/.compat/Dockerfile-${COMPONENT}" >> "$GITHUB_OUTPUT"
+
+      - name: Provision checksum-verified Docker Buildx plugin
+        id: buildx-plugin
+        run: |
+          set -euo pipefail
+          : "${BUILDX_VERSION:?BUILDX_VERSION is required}"
+          : "${BUILDX_ASSET_NAME:?BUILDX_ASSET_NAME is required}"
+          : "${BUILDX_LINUX_AMD64_SHA256:?BUILDX_LINUX_AMD64_SHA256 is required}"
+          [[ "${BUILDX_VERSION}" == "v0.39.1" ]] || { echo "::error::Docker Buildx version does not match pinned v0.39.1"; exit 1; }
+          [[ "${BUILDX_ASSET_NAME}" == "buildx-v0.39.1.linux-amd64" ]] || { echo "::error::Docker Buildx asset name does not match pinned buildx-v0.39.1.linux-amd64"; exit 1; }
+          [[ "${BUILDX_LINUX_AMD64_SHA256}" =~ ^[0-9a-f]{64}$ ]] || { echo '::error::Docker Buildx SHA256 is not a lowercase 64-character digest'; exit 1; }
+          [[ -n "${RUNNER_TEMP:-}" && "${RUNNER_TEMP}" == /* && -d "${RUNNER_TEMP}" ]] || { echo '::error::Docker Buildx provisioning requires job-scoped RUNNER_TEMP'; exit 1; }
+          for tool in bash chmod cp curl docker env mkdir mktemp mv readlink rm sha256sum; do
+            command -v "${tool}" >/dev/null 2>&1 || { echo "::error::Docker Buildx provisioning missing host prerequisite: ${tool}"; exit 1; }
+          done
+          runner_temp="$(readlink -f "${RUNNER_TEMP}")"
+          scratch="$(mktemp -d "${runner_temp}/docker-publish-buildx.XXXXXXXX")"
+          case "${scratch}" in
+            "${runner_temp}"/docker-publish-buildx.*) ;;
+            *)
+              echo '::error::Docker Buildx scratch directory is not job-scoped under RUNNER_TEMP'
+              exit 1
+              ;;
+          esac
+          mkdir -p "${scratch}/config/cli-plugins" "${scratch}/tmp"
+          docker_config="${scratch}/config"
+          asset_path="${scratch}/tmp/${BUILDX_ASSET_NAME}"
+          if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+            "https://github.com/docker/buildx/releases/download/${BUILDX_VERSION}/${BUILDX_ASSET_NAME}" \
+            -o "${asset_path}" 2>/dev/null; then
+            echo '::error::Docker publish Buildx tool provisioning failed at download stage for buildx: download failed; refusing installation and execution' >&2
+            exit 1
+          fi
+          [[ -f "${asset_path}" && ! -L "${asset_path}" && -s "${asset_path}" ]] || { echo '::error::Downloaded Docker Buildx asset is not a regular non-empty file'; exit 1; }
+          printf '%s  %s\n' "${BUILDX_LINUX_AMD64_SHA256}" "${asset_path}" | sha256sum -c - >/dev/null || { echo "::error::Docker Buildx asset checksum mismatch for ${BUILDX_ASSET_NAME}; refusing installation and execution"; exit 1; }
+          chmod 0755 "${asset_path}"
+          cp -- "${asset_path}" "${docker_config}/cli-plugins/docker-buildx"
+          chmod 0755 "${docker_config}/cli-plugins/docker-buildx"
+          rm -f -- "${asset_path}"
+          plugin_path="${docker_config}/cli-plugins/docker-buildx"
+          [[ -f "${plugin_path}" && -x "${plugin_path}" && ! -L "${plugin_path}" ]] || { echo '::error::Installed Docker Buildx plugin is not a regular executable file'; exit 1; }
+          version_output="$(env HOME="${scratch}/tmp" DOCKER_CONFIG="${docker_config}" docker buildx version)"
+          [[ "${version_output}" =~ ^github\.com/docker/buildx\ v0\.39\.1\ [0-9a-f]+$ ]] || { echo "::error::Installed Docker Buildx plugin version does not match pinned v0.39.1: ${version_output}"; exit 1; }
+          printf 'DOCKER_CONFIG=%s\n' "${docker_config}" >> "${GITHUB_ENV}"
+          printf 'docker-config=%s\n' "${docker_config}" >> "${GITHUB_OUTPUT}"
+          printf 'buildx-bin=%s\n' "${plugin_path}" >> "${GITHUB_OUTPUT}"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4
+        env:
+          DOCKER_CONFIG: ${{ steps.buildx-plugin.outputs.docker-config }}
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create pinned Docker Buildx builder
+        id: buildx
+        env:
+          DOCKER_CONFIG: ${{ steps.buildx-plugin.outputs.docker-config }}
+        run: |
+          set -euo pipefail
+          : "${DOCKER_CONFIG:?DOCKER_CONFIG is required}"
+          buildkit_image="moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"
+          builder_name="docker-publish-buildx-${GITHUB_RUN_ID:-job}-${GITHUB_RUN_ATTEMPT:-1}"
+          [[ "${builder_name}" =~ ^[A-Za-z0-9_.-]+$ ]] || { echo '::error::Computed Docker Buildx builder name is malformed'; exit 1; }
+          docker buildx create \
+            --name "${builder_name}" \
+            --driver docker-container \
+            --driver-opt "image=${buildkit_image}" \
+            --platform linux/amd64 \
+            --use
+          printf 'name=%s\n' "${builder_name}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify pinned Docker Buildx and BuildKit
+        env:
+          BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
+        run: |
+          set -euo pipefail
+          buildx_version="v0.39.1"
+          buildkit_version="v0.35.2"
+          buildkit_image="moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"
+          [[ -n "${BUILDX_BUILDER:-}" ]] || { echo '::error::Provisioned Docker Buildx builder name is missing'; exit 1; }
+          version_output="$(docker buildx version)"
+          [[ "${version_output}" != *$'\n'* ]] || { echo '::error::Selected Docker Buildx version output has unexpected lines'; exit 1; }
+          read -r buildx_package parsed_buildx_version buildx_revision buildx_extra <<< "${version_output}"
+          [[ "${buildx_package}" == "github.com/docker/buildx" ]] || { echo "::error::Selected Docker Buildx package does not match upstream: ${version_output}"; exit 1; }
+          [[ "${parsed_buildx_version}" == "${buildx_version}" ]] || { echo "::error::Selected Docker Buildx version does not match pinned ${buildx_version}: ${version_output}"; exit 1; }
+          [[ -z "${buildx_extra:-}" ]] || { echo "::error::Selected Docker Buildx version output has unexpected fields: ${version_output}"; exit 1; }
+          if [[ -n "${buildx_revision:-}" && ! "${buildx_revision}" =~ ^[0-9a-f]+$ ]]; then
+            echo "::error::Selected Docker Buildx revision is not hexadecimal: ${version_output}"
+            exit 1
+          fi
+          if ! inspect_output="$(docker buildx inspect --bootstrap)"; then
+            echo '::error::Failed to inspect selected Docker Buildx builder'
+            exit 1
+          fi
+          parse_buildx_inspect() {
+            local line field value
+            local builder_name_count=0 builder_name_value=""
+            local builder_driver_count=0 builder_driver_value=""
+            local in_nodes=0 node_count=0 current_node=0
+            local node_name_value="" node_driver_options_count=0 node_driver_options_value=""
+            local node_buildkit_count=0 node_buildkit_value=""
+            local image_count image_value key token_remaining consumed
+            local node_re='^[[:space:]]*Nodes:[[:space:]]*$'
+            local field_re='^[[:space:]]*([^:]+):[[:space:]]*(.*[^[:space:]])?[[:space:]]*$'
+            local option_re='^([A-Za-z0-9_.-]+)="([^"]*)"( |$)'
+            finish_node() {
+              (( current_node )) || return 0
+              [[ -n "${node_name_value}" ]] || { echo '::error::Selected Docker Buildx node has no name'; exit 1; }
+              (( node_driver_options_count == 1 )) || { echo '::error::Selected Docker Buildx node has an unexpected number of driver option lines'; exit 1; }
+              image_count=0
+              image_value=""
+              token_remaining="${node_driver_options_value}"
+              while [[ -n "${token_remaining}" ]]; do
+                [[ "${token_remaining}" =~ ${option_re} ]] || { echo '::error::Selected Docker Buildx node driver options are malformed'; exit 1; }
+                key="${BASH_REMATCH[1]}"
+                value="${BASH_REMATCH[2]}"
+                consumed="${BASH_REMATCH[0]}"
+                if [[ "${key}" == "image" ]]; then
+                  image_count=$((image_count + 1))
+                  image_value="${value}"
+                fi
+                token_remaining="${token_remaining:${#consumed}}"
+              done
+              if (( image_count != 1 )) || [[ "${image_value}" != "${buildkit_image}" ]]; then
+                echo "::error::Selected BuildKit image does not match digest-pinned ${buildkit_image}"
+                exit 1
+              fi
+              if (( node_buildkit_count != 1 )) || [[ "${node_buildkit_value}" != "${buildkit_version}" ]]; then
+                echo "::error::Selected BuildKit version does not match pinned ${buildkit_version}"
+                exit 1
+              fi
+            }
+            while IFS= read -r line || [[ -n "${line}" ]]; do
+              if [[ "${line}" =~ ^[[:space:]]*$ ]]; then
+                continue
+              fi
+              if [[ "${line}" =~ ${node_re} ]]; then
+                (( in_nodes == 0 )) || { echo '::error::Docker Buildx inspect output has duplicate node sections'; exit 1; }
+                in_nodes=1
+                continue
+              fi
+              if [[ ! "${line}" =~ ${field_re} ]]; then
+                continue
+              fi
+              field="${BASH_REMATCH[1]}"
+              value="${BASH_REMATCH[2]:-}"
+              if (( in_nodes == 0 )); then
+                case "${field}" in
+                  Name) builder_name_count=$((builder_name_count + 1)); builder_name_value="${value}" ;;
+                  Driver) builder_driver_count=$((builder_driver_count + 1)); builder_driver_value="${value}" ;;
+                  Error) echo '::error::Docker Buildx inspect reported a builder error'; exit 1 ;;
+                esac
+              else
+                case "${field}" in
+                  Name)
+                    finish_node
+                    current_node=1
+                    node_count=$((node_count + 1))
+                    node_name_value="${value}"
+                    node_driver_options_count=0
+                    node_driver_options_value=""
+                    node_buildkit_count=0
+                    node_buildkit_value=""
+                    ;;
+                  Driver\ Options)
+                    (( current_node == 1 )) || { echo '::error::Docker Buildx inspect node field appears outside a node'; exit 1; }
+                    node_driver_options_count=$((node_driver_options_count + 1))
+                    node_driver_options_value="${value}"
+                    ;;
+                  BuildKit\ version|BuildKit)
+                    (( current_node == 1 )) || { echo '::error::Docker Buildx inspect node field appears outside a node'; exit 1; }
+                    node_buildkit_count=$((node_buildkit_count + 1))
+                    node_buildkit_value="${value}"
+                    ;;
+                  Error) echo '::error::Docker Buildx inspect reported a node error'; exit 1 ;;
+                esac
+              fi
+            done <<< "${inspect_output}"
+            (( in_nodes == 1 )) || { echo '::error::Docker Buildx inspect output has no node section'; exit 1; }
+            (( builder_name_count == 1 )) || { echo '::error::Docker Buildx inspect output has an unexpected builder name'; exit 1; }
+            [[ "${builder_name_value}" == "${BUILDX_BUILDER}" ]] || { echo "::error::Selected Docker Buildx builder name ${builder_name_value} does not match provisioned ${BUILDX_BUILDER}"; exit 1; }
+            (( builder_driver_count == 1 )) || { echo '::error::Docker Buildx inspect output has an unexpected driver'; exit 1; }
+            [[ "${builder_driver_value}" == "docker-container" ]] || { echo '::error::Selected Docker Buildx driver is not docker-container'; exit 1; }
+            (( node_count == 1 )) || { echo '::error::Selected Docker Buildx builder must have exactly one node'; exit 1; }
+            finish_node
+          }
+          parse_buildx_inspect "${inspect_output}"
+
+      - name: Install crane
+        id: crane
+        run: |
+          set -euo pipefail
+          : "${CRANE_VERSION:?CRANE_VERSION is required}"
+          : "${CRANE_LINUX_AMD64_SHA256:?CRANE_LINUX_AMD64_SHA256 is required}"
+          scratch="$(mktemp -d "$RUNNER_TEMP/docker-publish-crane.XXXXXXXX")"
+          case "${scratch}" in
+            "${RUNNER_TEMP}"/docker-publish-crane.*) ;;
+            *)
+              echo '::error::crane scratch directory is not job-scoped under RUNNER_TEMP'
+              exit 1
+              ;;
+          esac
+          mkdir -p "${scratch}/bin" "${scratch}/tmp"
+          archive="${scratch}/tmp/crane.tar.gz"
+          if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" \
+            -o "${archive}" 2>/dev/null; then
+            echo '::error::Docker publish tool provisioning failed at download stage for crane: download failed; refusing extraction and execution' >&2
+            exit 1
+          fi
+          if ! printf '%s  %s\n' "${CRANE_LINUX_AMD64_SHA256}" "${archive}" | sha256sum -c - >/dev/null 2>&1; then
+            echo '::error::Docker publish tool provisioning failed at checksum stage for crane: checksum FAILED; refusing extraction and execution' >&2
+            exit 1
+          fi
+          if ! tar -xzf "${archive}" -C "${scratch}/bin" crane 2>/dev/null; then
+            echo '::error::Docker publish tool provisioning failed at extraction stage for crane: extraction failed; refusing execution' >&2
+            exit 1
+          fi
+          rm -f "${archive}"
+          crane_bin="${scratch}/bin/crane"
+          [[ -f "${crane_bin}" && -x "${crane_bin}" && ! -L "${crane_bin}" ]] || { echo '::error::Extracted crane is not a regular executable file'; exit 1; }
+          version_output="$(env -i HOME="${scratch}/tmp" PATH="${scratch}/bin:/usr/bin:/bin" "${crane_bin}" version)"
+          [[ "${version_output}" == "${CRANE_VERSION#v}" ]] || { echo "::error::Installed crane version does not match pinned ${CRANE_VERSION#v}"; exit 1; }
+          printf '%s\n' "${scratch}/bin" >> "$GITHUB_PATH"
+          printf 'crane=%s\n' "${crane_bin}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify selected crane executable
+        env:
+          CRANE_BIN: ${{ steps.crane.outputs.crane }}
+        run: |
+          set -euo pipefail
+          : "${CRANE_BIN:?CRANE_BIN is required}"
+          : "${CRANE_VERSION:?CRANE_VERSION is required}"
+          case "${CRANE_BIN}" in
+            "${RUNNER_TEMP}"/docker-publish-crane.*/bin/crane) ;;
+            *)
+              echo '::error::crane executable is not in job-scoped RUNNER_TEMP scratch'
+              exit 1
+              ;;
+          esac
+          [[ -f "${CRANE_BIN}" && -x "${CRANE_BIN}" && ! -L "${CRANE_BIN}" ]] || { echo '::error::crane executable is not a regular executable file'; exit 1; }
+          selected="$(command -v crane)" || { echo '::error::crane is not selected on PATH'; exit 1; }
+          [[ "${selected}" == "${CRANE_BIN}" ]] || { echo "::error::Selected crane executable ${selected} does not match pinned crane binary ${CRANE_BIN}"; exit 1; }
+          version_output="$(env -i HOME="${RUNNER_TEMP}" PATH="${PATH}" "${selected}" version)"
+          [[ "${version_output}" == "${CRANE_VERSION#v}" ]] || { echo "::error::Selected crane version does not match pinned ${CRANE_VERSION#v}"; exit 1; }
+
+      - name: Build and push image by digest
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a  # v7.3.0
+        with:
+          context: ${{ matrix.context }}
+          builder: ${{ steps.buildx.outputs.name }}
+          file: ${{ steps.dockerfile.outputs.file }}
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          build-args: |
+            DIGITALYGO_CONTAINER_VERSION=${{ env.VERSION }}
+            DIGITALYGO_CONTAINER_REVISION=${{ env.COMMIT_SHA }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Verify pushed digest and container version
+        id: digest
+        env:
+          IMAGE: ${{ env.IMAGE }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          EXPECTED_VERSION: ${{ env.VERSION }}
+          EXPECTED_REVISION: ${{ env.COMMIT_SHA }}
+        run: |
+          set -euo pipefail
+          verified="$(python3 .trusted-automation/.github/scripts/docker-publish.py verify-digest \
+            --image "${IMAGE}" \
+            --digest "${DIGEST}" \
+            --expected-version "${EXPECTED_VERSION}" \
+            --expected-revision "${EXPECTED_REVISION}")"
+          echo "reference=${verified}" >> "$GITHUB_OUTPUT"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Install checksum-verified Trivy in job scratch
+        id: trivy
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d "$RUNNER_TEMP/docker-publish-scan.XXXXXXXX")"
+          case "$scratch" in
+            "$RUNNER_TEMP"/docker-publish-scan.*) ;;
+            *)
+              echo "::error::Trivy scratch directory is not job-scoped under RUNNER_TEMP"
+              exit 1
+              ;;
+          esac
+          mkdir -p "$scratch/bin" "$scratch/cache" "$scratch/reports" "$scratch/logs" "$scratch/tmp"
+          archive="$scratch/trivy.tar.gz"
+          if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+            "https://github.com/aquasecurity/trivy/releases/download/${TRIVY_VERSION}/trivy_${TRIVY_VERSION#v}_Linux-64bit.tar.gz" \
+            -o "$archive" 2>/dev/null; then
+            echo '::error::Docker publish Trivy tool provisioning failed at download stage for trivy: download failed; refusing extraction and execution' >&2
+            exit 1
+          fi
+          if ! printf '%s  %s\n' "${TRIVY_LINUX_AMD64_SHA256}" "$archive" | sha256sum -c - >/dev/null 2>&1; then
+            echo '::error::Docker publish Trivy tool provisioning failed at checksum stage for trivy: checksum FAILED; refusing extraction and execution' >&2
+            exit 1
+          fi
+          if ! tar -xzf "$archive" -C "$scratch/bin" trivy 2>/dev/null; then
+            echo '::error::Docker publish Trivy tool provisioning failed at extraction stage for trivy: extraction failed; refusing execution' >&2
+            exit 1
+          fi
+          rm -f "$archive"
+          version_output="$("$scratch/bin/trivy" --version)"
+          case "$version_output" in
+            *"Version: ${TRIVY_VERSION#v}"*) ;;
+            *)
+              echo "::error::Installed Trivy version does not match pinned ${TRIVY_VERSION}"
+              exit 1
+              ;;
+          esac
+          {
+            echo "scratch=${scratch}"
+            echo "bin=${scratch}/bin"
+            echo "cache=${scratch}/cache"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Scan exact pushed digest for vulnerabilities and secrets
+        id: scan
+        env:
+          REFERENCE: ${{ steps.digest.outputs.reference }}
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          TRIVY_SCRATCH: ${{ steps.trivy.outputs.scratch }}
+          TRIVY_CACHE_DIR: ${{ steps.trivy.outputs.cache }}
+          TRIVY_BIN: ${{ steps.trivy.outputs.bin }}
+        run: |
+          set -euo pipefail
+          vuln_report="${TRIVY_SCRATCH}/reports/vulnerabilities.json"
+          secret_report="${TRIVY_SCRATCH}/reports/secrets.json"
+          vuln_log="${TRIVY_SCRATCH}/logs/vulnerabilities.log"
+          secret_log="${TRIVY_SCRATCH}/logs/secrets.log"
+          cd "${TRIVY_SCRATCH}"
+          set +e
+          env -i HOME="${HOME}" PATH="${TRIVY_BIN}:${PATH}" TMPDIR="${TRIVY_SCRATCH}/tmp" \
+            TRIVY_USERNAME="${TRIVY_USERNAME}" TRIVY_PASSWORD="${TRIVY_PASSWORD}" \
+            "${TRIVY_BIN}/trivy" image \
+              --cache-dir "${TRIVY_CACHE_DIR}" \
+              --image-src remote --platform linux/amd64 \
+              --ignorefile /dev/null \
+              --scanners vuln --pkg-types os,library \
+              --severity HIGH,CRITICAL --ignore-unfixed=false \
+              --exit-code 0 --format json \
+              --output "${vuln_report}" "${REFERENCE}" >"${vuln_log}" 2>&1
+          vuln_status=$?
+          env -i HOME="${HOME}" PATH="${TRIVY_BIN}:${PATH}" TMPDIR="${TRIVY_SCRATCH}/tmp" \
+            TRIVY_USERNAME="${TRIVY_USERNAME}" TRIVY_PASSWORD="${TRIVY_PASSWORD}" \
+            "${TRIVY_BIN}/trivy" image \
+              --cache-dir "${TRIVY_CACHE_DIR}" \
+              --image-src remote --platform linux/amd64 \
+              --ignorefile /dev/null \
+              --scanners secret \
+              --image-config-scanners secret \
+              --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
+              --exit-code 0 --format json \
+              --output "${secret_report}" "${REFERENCE}" >"${secret_log}" 2>&1
+          secret_status=$?
+          set -e
+          status=0
+          python3 "${GITHUB_WORKSPACE}/.trusted-automation/.github/scripts/docker-publish.py" evaluate-scans \
+            --reference "${REFERENCE}" \
+            --component "${COMPONENT}" \
+            --platform linux/amd64 \
+            --vuln-report "${vuln_report}" --vuln-exit "${vuln_status}" \
+            --vuln-log "${vuln_log}" \
+            --secret-report "${secret_report}" --secret-exit "${secret_status}" \
+            --secret-log "${secret_log}" || status=$?
+          rm -f "${vuln_log}" "${secret_log}" "${vuln_report}" "${secret_report}"
+          exit "${status}"
+
+      - name: Write evidence artifact
+        id: evidence
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          OUTPUT: evidence-${{ matrix.component }}.json
+        run: |
+          set -euo pipefail
+          python3 .trusted-automation/.github/scripts/docker-publish.py write-evidence \
+            --component "${COMPONENT}" \
+            --image "${IMAGE}" \
+            --digest "${DIGEST}" \
+            --release "${RELEASE_TAG}" \
+            --sha "${COMMIT_SHA}" \
+            --output "${OUTPUT}"
+
+      - name: Upload evidence artifact
+        id: evidence_upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: evidence-${{ matrix.component }}
+          path: evidence-${{ matrix.component }}.json
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Write status artifact
+        if: always()
+        run: |
+          cat <<EOF > "status-${COMPONENT}.json"
+          {
+            "component": "${COMPONENT}",
+            "status": "${{ job.status }}",
+            "build": "${{ steps.build.outcome }}",
+            "digest": "${{ steps.digest.outcome }}",
+            "scan": "${{ steps.scan.outcome }}",
+            "evidence": "${{ steps.evidence.outcome }}",
+            "evidence_upload": "${{ steps.evidence_upload.outcome }}"
+          }
+          EOF
+
+      - name: Upload status artifact
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: status-${{ matrix.component }}
+          path: status-${{ matrix.component }}.json
+          retention-days: 1
+          if-no-files-found: error
+
+  promote:
+    name: Promote images
+    needs:
+      - validate
+      - build-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: docker-publish-promote-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      api_reference: ${{ steps.promote.outputs.api_reference }}
+      migrate_reference: ${{ steps.promote.outputs.migrate_reference }}
+      converter_reference: ${{ steps.promote.outputs.converter_reference }}
+      api_digest: ${{ steps.promote.outputs.api_digest }}
+      migrate_digest: ${{ steps.promote.outputs.migrate_digest }}
+      converter_digest: ${{ steps.promote.outputs.converter_digest }}
+      release_tag: ${{ steps.promote.outputs.release_tag }}
+      sha: ${{ steps.promote.outputs.sha }}
+      promoted: ${{ steps.promote.outputs.promoted }}
+    env:
+      RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+      CHANNEL: ${{ needs.validate.outputs.channel }}
+      BRANCH: ${{ needs.validate.outputs.branch }}
+      COMMIT_SHA: ${{ needs.validate.outputs.sha }}
+      SHORT_SHA: ${{ needs.validate.outputs.short_sha }}
+      IMAGE_BASE: ${{ needs.validate.outputs.image_base }}
+    steps:
+      - name: Preflight hosted runner and Docker promotion prerequisites
+        id: preflight
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          FAMILY: ${{ runner.environment }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          [[ "${REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Docker publish requires canonical repository digitalygo/fake-filesystem-for-agents'; exit 1; }
+          [[ "${REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Docker publish requires the canonical repository id'; exit 1; }
+          [[ "${VISIBILITY}/${REPOSITORY_PRIVATE}" == "public/false" ]] || { echo '::error::Docker publish requires the public repository'; exit 1; }
+          [[ "${DEFAULT_BRANCH}" == "alpha" ]] || { echo '::error::Docker publish requires trusted default branch alpha'; exit 1; }
+          [[ "${REF_TYPE}" == "branch" && "${REF}" == "refs/heads/alpha" ]] || { echo '::error::Docker publish requires the trusted default alpha workflow ref'; exit 1; }
+          [[ "${EVENT_NAME}" == "workflow_run" ]] || { echo '::error::Docker publish supports only workflow_run events'; exit 1; }
+          [[ "${WORKFLOW_NAME}" == "Docker publish privileged" ]] || { echo '::error::Docker publish is running from an unexpected workflow definition'; exit 1; }
+          [[ "${WORKFLOW_REF}" == "digitalygo/fake-filesystem-for-agents/.github/workflows/docker-publish-privileged.yml@refs/heads/alpha" ]] || { echo '::error::Docker publish requires the trusted default alpha privileged workflow source'; exit 1; }
+          [[ "${WORKFLOW_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Docker publish requires exact github.workflow_sha commit'; exit 1; }
+          [[ "${FAMILY}" == "github-hosted" ]] || { echo '::error::Docker publish requires compatible GitHub-hosted runners'; exit 1; }
+          [[ "${RUNNER_OS}" == "Linux" && "${RUNNER_ARCH}" == "X64" && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || { echo '::error::Docker publish requires a Linux X64 runner'; exit 1; }
+          [[ "${EUID}" -ne 0 ]] || { echo '::error::Docker publish requires a non-root runner user'; exit 1; }
+          for tool in bash chmod cp curl docker env gh git gzip ln mkdir mktemp mv readlink rm sha256sum tar uname; do
+            command -v "${tool}" >/dev/null 2>&1 || { echo "::error::Docker publish missing host prerequisite: ${tool}"; exit 1; }
+          done
+          git --version || { echo '::error::Docker publish requires working git'; exit 1; }
+          gh --version || { echo '::error::Docker publish requires working gh'; exit 1; }
+          docker --version || { echo '::error::Docker publish requires Docker CLI'; exit 1; }
+          docker info >/dev/null || { echo '::error::Docker publish requires Docker daemon access'; exit 1; }
+          [[ -s /etc/ssl/certs/ca-certificates.crt ]] || { echo '::error::Docker publish requires trusted system TLS certificates'; exit 1; }
+
+      - name: Check out trusted workflow automation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .trusted-automation
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify trusted workflow source
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ -d .trusted-automation && ! -L .trusted-automation ]] || { echo '::error::Docker publish requires trusted .trusted-automation checkout'; exit 1; }
+          trusted_root="$(readlink -f .trusted-automation)"
+          [[ -n "${trusted_root}" && "${trusted_root}" != "/" ]] || { echo '::error::Docker publish trusted workflow checkout cannot be resolved'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker-publish.py && ! -L .trusted-automation/.github/scripts/docker-publish.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker-publish.py'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker_publish_build.py && ! -L .trusted-automation/.github/scripts/docker_publish_build.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker_publish_build.py'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker_publish_request.py && ! -L .trusted-automation/.github/scripts/docker_publish_request.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker_publish_request.py'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker_publish_scan.py && ! -L .trusted-automation/.github/scripts/docker_publish_scan.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker_publish_scan.py'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/docker_publish_version.py && ! -L .trusted-automation/.github/scripts/docker_publish_version.py ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/scripts/docker_publish_version.py'; exit 1; }
+          [[ -f .trusted-automation/.github/actions/setup-python/action.yml && ! -L .trusted-automation/.github/actions/setup-python/action.yml ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/actions/setup-python/action.yml'; exit 1; }
+          [[ -f .trusted-automation/.github/actions/setup-python/setup-python.sh && ! -L .trusted-automation/.github/actions/setup-python/setup-python.sh ]] || { echo '::error::Docker publish requires trusted .trusted-automation/.github/actions/setup-python/setup-python.sh'; exit 1; }
+          for helper in \
+            .trusted-automation/.github/scripts/docker-publish.py \
+            .trusted-automation/.github/scripts/docker_publish_build.py \
+            .trusted-automation/.github/scripts/docker_publish_request.py \
+            .trusted-automation/.github/scripts/docker_publish_scan.py \
+            .trusted-automation/.github/scripts/docker_publish_version.py \
+            .trusted-automation/.github/actions/setup-python/action.yml \
+            .trusted-automation/.github/actions/setup-python/setup-python.sh; do
+            resolved_helper="$(readlink -f "${helper}")"
+            [[ "${resolved_helper}" == "${trusted_root}/"* ]] || { echo "::error::Docker publish trusted helper ${helper} resolves outside the trusted workflow checkout"; exit 1; }
+          done
+          actual_trusted="$(git -C .trusted-automation rev-parse HEAD)"
+          [[ "${actual_trusted}" == "${WORKFLOW_SHA}" ]] || { echo "::error::trusted workflow source ${actual_trusted} does not match workflow commit ${WORKFLOW_SHA}"; exit 1; }
+
+      - name: Set up Python
+        id: setup-python
+        uses: ./.trusted-automation/.github/actions/setup-python
+        env:
+          AGENT_TOOLSDIRECTORY: ${{ runner.temp }}/docker-publish-promote-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          toolcache-root: ${{ runner.temp }}/docker-publish-promote-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+          python-version: '3.13.12'
+          architecture: x64
+          check-latest: false
+          update-environment: 'true'
+
+      - name: Verify Python 3.13.12 runtime
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+          EXPECTED_PYTHON_ROOT: ${{ runner.temp }}/docker-publish-promote-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import os
+          import ssl
+          import sys
+          from pathlib import Path
+
+          setup_python_path = os.environ.get("PYTHON_PATH", "")
+          expected_python_root = os.environ.get("EXPECTED_PYTHON_ROOT", "")
+          if not setup_python_path or not expected_python_root:
+              raise SystemExit("::error::setup-python python-path and expected job-scoped Python root are required")
+          setup_path = Path(setup_python_path)
+          expected_root_path = Path(expected_python_root)
+          selected_path = Path(sys.executable)
+          if not setup_path.is_absolute() or not expected_root_path.is_absolute() or not selected_path.is_absolute():
+              raise SystemExit("::error::Python runtime paths must be absolute")
+          try:
+              resolved_expected_root = expected_root_path.resolve(strict=True)
+              resolved_setup = setup_path.resolve(strict=True)
+              resolved_selected = selected_path.resolve(strict=True)
+          except OSError as error:
+              raise SystemExit(f"::error::Selected Python runtime cannot be resolved: {error}") from error
+          if not resolved_setup.is_relative_to(resolved_expected_root):
+              raise SystemExit("::error::setup-python python-path escapes the expected job-scoped Python root")
+          if not resolved_selected.is_relative_to(resolved_expected_root):
+              raise SystemExit("::error::Selected Python executable is outside the expected job-scoped Python root")
+          if resolved_selected != resolved_setup:
+              raise SystemExit(f"::error::Selected Python executable {resolved_selected} does not match setup-python python-path {resolved_setup}")
+          assert sys.version_info[:3] == (3, 13, 12), sys.version
+          assert ssl.create_default_context().get_ca_certs()
+          print("Python 3.13.12 ready")
+          PY
+
+      - name: Download api evidence
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: evidence-api
+          path: evidence
+
+      - name: Download migrate evidence
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: evidence-migrate
+          path: evidence
+
+      - name: Download converter evidence
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: evidence-converter
+          path: evidence
+
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f  # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install crane
+        id: crane
+        run: |
+          set -euo pipefail
+          : "${CRANE_VERSION:?CRANE_VERSION is required}"
+          : "${CRANE_LINUX_AMD64_SHA256:?CRANE_LINUX_AMD64_SHA256 is required}"
+          scratch="$(mktemp -d "$RUNNER_TEMP/docker-publish-crane.XXXXXXXX")"
+          case "${scratch}" in
+            "${RUNNER_TEMP}"/docker-publish-crane.*) ;;
+            *)
+              echo '::error::crane scratch directory is not job-scoped under RUNNER_TEMP'
+              exit 1
+              ;;
+          esac
+          mkdir -p "${scratch}/bin" "${scratch}/tmp"
+          archive="${scratch}/tmp/crane.tar.gz"
+          if ! curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" \
+            -o "${archive}" 2>/dev/null; then
+            echo '::error::Docker publish tool provisioning failed at download stage for crane: download failed; refusing extraction and execution' >&2
+            exit 1
+          fi
+          if ! printf '%s  %s\n' "${CRANE_LINUX_AMD64_SHA256}" "${archive}" | sha256sum -c - >/dev/null 2>&1; then
+            echo '::error::Docker publish tool provisioning failed at checksum stage for crane: checksum FAILED; refusing extraction and execution' >&2
+            exit 1
+          fi
+          if ! tar -xzf "${archive}" -C "${scratch}/bin" crane 2>/dev/null; then
+            echo '::error::Docker publish tool provisioning failed at extraction stage for crane: extraction failed; refusing execution' >&2
+            exit 1
+          fi
+          rm -f "${archive}"
+          crane_bin="${scratch}/bin/crane"
+          [[ -f "${crane_bin}" && -x "${crane_bin}" && ! -L "${crane_bin}" ]] || { echo '::error::Extracted crane is not a regular executable file'; exit 1; }
+          version_output="$(env -i HOME="${scratch}/tmp" PATH="${scratch}/bin:/usr/bin:/bin" "${crane_bin}" version)"
+          [[ "${version_output}" == "${CRANE_VERSION#v}" ]] || { echo "::error::Installed crane version does not match pinned ${CRANE_VERSION#v}"; exit 1; }
+          printf '%s\n' "${scratch}/bin" >> "$GITHUB_PATH"
+          printf 'crane=%s\n' "${crane_bin}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify selected crane executable
+        env:
+          CRANE_BIN: ${{ steps.crane.outputs.crane }}
+        run: |
+          set -euo pipefail
+          : "${CRANE_BIN:?CRANE_BIN is required}"
+          : "${CRANE_VERSION:?CRANE_VERSION is required}"
+          case "${CRANE_BIN}" in
+            "${RUNNER_TEMP}"/docker-publish-crane.*/bin/crane) ;;
+            *)
+              echo '::error::crane executable is not in job-scoped RUNNER_TEMP scratch'
+              exit 1
+              ;;
+          esac
+          [[ -f "${CRANE_BIN}" && -x "${CRANE_BIN}" && ! -L "${CRANE_BIN}" ]] || { echo '::error::crane executable is not a regular executable file'; exit 1; }
+          selected="$(command -v crane)" || { echo '::error::crane is not selected on PATH'; exit 1; }
+          [[ "${selected}" == "${CRANE_BIN}" ]] || { echo "::error::Selected crane executable ${selected} does not match pinned crane binary ${CRANE_BIN}"; exit 1; }
+          version_output="$(env -i HOME="${RUNNER_TEMP}" PATH="${PATH}" "${selected}" version)"
+          [[ "${version_output}" == "${CRANE_VERSION#v}" ]] || { echo "::error::Selected crane version does not match pinned ${CRANE_VERSION#v}"; exit 1; }
+
+      - name: Determine channel alias eligibility
+        id: alias
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+          CHANNEL: ${{ env.CHANNEL }}
+        run: |
+          set -euo pipefail
+          releases_file="$(mktemp "$RUNNER_TEMP/published-releases.XXXXXXXX.json")"
+          if ! gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq '.[] | {id: .id, tag_name: .tag_name, draft: .draft, prerelease: .prerelease, published_at: .published_at}' > "${releases_file}"; then
+            echo "::error::Failed to list published GitHub releases; cannot verify whether ${RELEASE_TAG} is the newest release in channel '${CHANNEL}'. Channel alias will not be moved"
+            exit 1
+          fi
+          python3 .trusted-automation/.github/scripts/docker-publish.py alias-eligibility \
+            --release-tag "${RELEASE_TAG}" \
+            --channel "${CHANNEL}" \
+            --releases-file "${releases_file}" \
+            --github-output "${GITHUB_OUTPUT}"
+
+      - name: Promote scanned images
+        id: promote
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          IMAGE_BASE: ${{ env.IMAGE_BASE }}
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+          CHANNEL: ${{ env.CHANNEL }}
+          COMMIT_SHA: ${{ env.COMMIT_SHA }}
+          SHORT_SHA: ${{ env.SHORT_SHA }}
+          ALIAS_ELIGIBLE: ${{ steps.alias.outputs.eligible }}
+          ALIAS_LATEST_ELIGIBLE: ${{ steps.alias.outputs.eligible_latest }}
+          ALIAS_MAJOR_ELIGIBLE: ${{ steps.alias.outputs.eligible_major }}
+          ALIAS_MINOR_ELIGIBLE: ${{ steps.alias.outputs.eligible_minor }}
+        run: |
+          set -euo pipefail
+          for value in "${ALIAS_ELIGIBLE}" "${ALIAS_LATEST_ELIGIBLE}" "${ALIAS_MAJOR_ELIGIBLE}" "${ALIAS_MINOR_ELIGIBLE}"; do
+            case "${value}" in
+              true|false) ;;
+              *)
+                echo '::error::Channel alias eligibility output is not a boolean'
+                exit 1
+                ;;
+            esac
+          done
+          if [ "${ALIAS_ELIGIBLE}" = "true" ]; then
+            alias_flag="--alias-eligible"
+          else
+            alias_flag="--no-alias-eligible"
+          fi
+          if [ "${ALIAS_LATEST_ELIGIBLE}" = "true" ]; then
+            latest_flag="--alias-latest-eligible"
+          else
+            latest_flag="--no-alias-latest-eligible"
+          fi
+          if [ "${ALIAS_MAJOR_ELIGIBLE}" = "true" ]; then
+            major_flag="--alias-major-eligible"
+          else
+            major_flag="--no-alias-major-eligible"
+          fi
+          if [ "${ALIAS_MINOR_ELIGIBLE}" = "true" ]; then
+            minor_flag="--alias-minor-eligible"
+          else
+            minor_flag="--no-alias-minor-eligible"
+          fi
+          python3 .trusted-automation/.github/scripts/docker-publish.py promote \
+            --evidence evidence/evidence-api.json evidence/evidence-migrate.json evidence/evidence-converter.json \
+            --expected-image-base "${IMAGE_BASE}" \
+            --release-tag "${RELEASE_TAG}" \
+            --channel "${CHANNEL}" \
+            --sha "${COMMIT_SHA}" \
+            --short-sha "${SHORT_SHA}" \
+            "${alias_flag}" \
+            "${latest_flag}" \
+            "${major_flag}" \
+            "${minor_flag}" \
+            --github-output "${GITHUB_OUTPUT}"
+
+  dispatch:
+    name: Dispatch swarm
+    needs: promote
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      API_REF: ${{ needs.promote.outputs.api_reference }}
+      MIGRATE_REF: ${{ needs.promote.outputs.migrate_reference }}
+      CONVERTER_REF: ${{ needs.promote.outputs.converter_reference }}
+      RELEASE_TAG: ${{ needs.promote.outputs.release_tag }}
+      COMMIT_SHA: ${{ needs.promote.outputs.sha }}
+    steps:
+      - name: Preflight hosted runner and dispatch prerequisites
+        id: preflight
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          FAMILY: ${{ runner.environment }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          [[ "${REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Docker publish requires canonical repository digitalygo/fake-filesystem-for-agents'; exit 1; }
+          [[ "${REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Docker publish requires the canonical repository id'; exit 1; }
+          [[ "${VISIBILITY}/${REPOSITORY_PRIVATE}" == "public/false" ]] || { echo '::error::Docker publish requires the public repository'; exit 1; }
+          [[ "${DEFAULT_BRANCH}" == "alpha" ]] || { echo '::error::Docker publish requires trusted default branch alpha'; exit 1; }
+          [[ "${REF_TYPE}" == "branch" && "${REF}" == "refs/heads/alpha" ]] || { echo '::error::Docker publish requires the trusted default alpha workflow ref'; exit 1; }
+          [[ "${EVENT_NAME}" == "workflow_run" ]] || { echo '::error::Docker publish supports only workflow_run events'; exit 1; }
+          [[ "${WORKFLOW_NAME}" == "Docker publish privileged" ]] || { echo '::error::Docker publish is running from an unexpected workflow definition'; exit 1; }
+          [[ "${WORKFLOW_REF}" == "digitalygo/fake-filesystem-for-agents/.github/workflows/docker-publish-privileged.yml@refs/heads/alpha" ]] || { echo '::error::Docker publish requires the trusted default alpha privileged workflow source'; exit 1; }
+          [[ "${WORKFLOW_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Docker publish requires exact github.workflow_sha commit'; exit 1; }
+          [[ "${FAMILY}" == "github-hosted" ]] || { echo '::error::Docker publish requires compatible GitHub-hosted runners'; exit 1; }
+          [[ "${RUNNER_OS}" == "Linux" && "${RUNNER_ARCH}" == "X64" && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || { echo '::error::Docker publish requires a Linux X64 runner'; exit 1; }
+          [[ "${EUID}" -ne 0 ]] || { echo '::error::Docker publish requires a non-root runner user'; exit 1; }
+          for tool in bash curl jq uname; do
+            command -v "${tool}" >/dev/null 2>&1 || { echo "::error::Docker publish missing host prerequisite: ${tool}"; exit 1; }
+          done
+          jq --version || { echo '::error::Docker publish requires working jq'; exit 1; }
+          [[ -s /etc/ssl/certs/ca-certificates.crt ]] || { echo '::error::Docker publish requires trusted system TLS certificates'; exit 1; }
+
+      - name: Dispatch swarm renovate run
+        env:
+          SWARM_REPOSITORY_DISPATCH_TOKEN: ${{ secrets.SWARM_REPOSITORY_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_TAG}" ] || [ -z "${COMMIT_SHA}" ] || [ -z "${API_REF}" ] || [ -z "${MIGRATE_REF}" ] || [ -z "${CONVERTER_REF}" ]; then
+            echo "::error::Required promote outputs missing for swarm dispatch"
+            exit 1
+          fi
+          if [ -z "${SWARM_REPOSITORY_DISPATCH_TOKEN}" ]; then
+            echo "Swarm dispatch skipped: SWARM_REPOSITORY_DISPATCH_TOKEN is not configured"
+            exit 0
+          fi
+          echo "::add-mask::${SWARM_REPOSITORY_DISPATCH_TOKEN}"
+          dispatch_url="https://api.github.com/repos/digitalygo/swarm/dispatches"
+          probe="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${dispatch_url}" \
+            -H "Authorization: Bearer ${SWARM_REPOSITORY_DISPATCH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -d '{"event_type":""}' || true)"
+          if [ "${probe}" != "422" ]; then
+            echo "Swarm dispatch skipped: capability probe returned HTTP ${probe:-network error}"
+            exit 0
+          fi
+          payload="$(jq -n \
+            --arg repository "${GITHUB_REPOSITORY}" \
+            --arg tag "${RELEASE_TAG}" \
+            --arg sha "${COMMIT_SHA}" \
+            --arg run_id "${GITHUB_RUN_ID}" \
+            --arg api_ref "${API_REF}" \
+            --arg migrate_ref "${MIGRATE_REF}" \
+            --arg converter_ref "${CONVERTER_REF}" \
+            '{event_type: "renovate-run", client_payload: {source_repository: $repository, release_tag: $tag, commit: $sha, run_id: $run_id, api_reference: $api_ref, migrate_reference: $migrate_ref, converter_reference: $converter_ref}}')"
+          status="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${dispatch_url}" \
+            -H "Authorization: Bearer ${SWARM_REPOSITORY_DISPATCH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -d "${payload}" || true)"
+          if [ "${status}" = "204" ]; then
+            echo "Successfully dispatched renovate run to digitalygo/swarm"
+          else
+            echo "::error::Swarm renovate-run dispatch failed with HTTP ${status:-network error}"
+            exit 1
+          fi
+
+  notify:
+    name: KChat notification
+    needs:
+      - validate
+      - build-scan
+      - promote
+      - dispatch
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Preflight hosted runner and notification prerequisites
+        id: preflight
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          FAMILY: ${{ runner.environment }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          [[ "${REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Docker publish requires canonical repository digitalygo/fake-filesystem-for-agents'; exit 1; }
+          [[ "${REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Docker publish requires the canonical repository id'; exit 1; }
+          [[ "${VISIBILITY}/${REPOSITORY_PRIVATE}" == "public/false" ]] || { echo '::error::Docker publish requires the public repository'; exit 1; }
+          [[ "${DEFAULT_BRANCH}" == "alpha" ]] || { echo '::error::Docker publish requires trusted default branch alpha'; exit 1; }
+          [[ "${REF_TYPE}" == "branch" && "${REF}" == "refs/heads/alpha" ]] || { echo '::error::Docker publish requires the trusted default alpha workflow ref'; exit 1; }
+          [[ "${EVENT_NAME}" == "workflow_run" ]] || { echo '::error::Docker publish supports only workflow_run events'; exit 1; }
+          [[ "${WORKFLOW_NAME}" == "Docker publish privileged" ]] || { echo '::error::Docker publish is running from an unexpected workflow definition'; exit 1; }
+          [[ "${WORKFLOW_REF}" == "digitalygo/fake-filesystem-for-agents/.github/workflows/docker-publish-privileged.yml@refs/heads/alpha" ]] || { echo '::error::Docker publish requires the trusted default alpha privileged workflow source'; exit 1; }
+          [[ "${WORKFLOW_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Docker publish requires exact github.workflow_sha commit'; exit 1; }
+          [[ "${FAMILY}" == "github-hosted" ]] || { echo '::error::Docker publish requires compatible GitHub-hosted runners'; exit 1; }
+          [[ "${RUNNER_OS}" == "Linux" && "${RUNNER_ARCH}" == "X64" && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || { echo '::error::Docker publish requires a Linux X64 runner'; exit 1; }
+          [[ "${EUID}" -ne 0 ]] || { echo '::error::Docker publish requires a non-root runner user'; exit 1; }
+          for tool in bash curl jq sed tr uname; do
+            command -v "${tool}" >/dev/null 2>&1 || { echo "::error::Docker publish missing host prerequisite: ${tool}"; exit 1; }
+          done
+          jq --version || { echo '::error::Docker publish requires working jq'; exit 1; }
+          [[ -s /etc/ssl/certs/ca-certificates.crt ]] || { echo '::error::Docker publish requires trusted system TLS certificates'; exit 1; }
+
+      - name: Download api status
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        continue-on-error: true
+        with:
+          name: status-api
+          path: status
+
+      - name: Download migrate status
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        continue-on-error: true
+        with:
+          name: status-migrate
+          path: status
+
+      - name: Download converter status
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        continue-on-error: true
+        with:
+          name: status-converter
+          path: status
+
+      - name: Send KChat notification
+        env:
+          KCHAT_WEBHOOK_URL: ${{ secrets.KCHAT_WEBHOOK_URL }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          BRANCH: ${{ needs.validate.outputs.branch }}
+          COMMIT_SHA: ${{ needs.validate.outputs.sha }}
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+          BUILD_SCAN_RESULT: ${{ needs.build-scan.result }}
+          PROMOTE_RESULT: ${{ needs.promote.result }}
+          DISPATCH_RESULT: ${{ needs.dispatch.result }}
+          API_REF: ${{ needs.promote.outputs.api_reference }}
+          MIGRATE_REF: ${{ needs.promote.outputs.migrate_reference }}
+          CONVERTER_REF: ${{ needs.promote.outputs.converter_reference }}
+          UPSTREAM_RUN_ID: ${{ github.event.workflow_run.id }}
+          UPSTREAM_WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          UPSTREAM_NAME: ${{ github.event.workflow_run.name }}
+          UPSTREAM_PATH: ${{ github.event.workflow_run.path }}
+          UPSTREAM_EVENT: ${{ github.event.workflow_run.event }}
+          UPSTREAM_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          UPSTREAM_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          UPSTREAM_REPOSITORY_ID: ${{ github.event.workflow_run.head_repository.id }}
+          UPSTREAM_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          UPSTREAM_SHA: ${{ github.event.workflow_run.head_sha }}
+          UPSTREAM_DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+        run: |
+          set -u
+          if [ -z "${KCHAT_WEBHOOK_URL:-}" ]; then
+            echo "KChat notification skipped: KCHAT_WEBHOOK_URL is not configured"
+            exit 0
+          fi
+          echo "::add-mask::${KCHAT_WEBHOOK_URL}"
+          tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|dev)\.[1-9][0-9]*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          display_re='^(release|workflow_dispatch) (v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|dev)\.[1-9][0-9]*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)( ([0-9a-f]{40}))?$'
+          sha_re='^[0-9a-f]{40}$'
+          branch_re='^[A-Za-z0-9._+/-]{1,200}$'
+          result_re='^(success|failure|cancelled|skipped)$'
+          safe_result() {
+            local value="${1:-}"
+            if [[ "${value}" =~ ${result_re} ]]; then
+              printf '%s' "${value}"
+            else
+              printf '%s' "unknown"
+            fi
+          }
+          safe_reference() {
+            local component="${1:-}"
+            local value="${2:-}"
+            if [ "${#value}" -le 255 ] && [[ "${value}" =~ ^ghcr\.io/digitalygo/fake-filesystem-for-agents-${component}@sha256:[0-9a-f]{64}$ ]]; then
+              printf '%s' "${value}"
+            fi
+          }
+          metadata_unavailable() {
+            echo "KChat notification commit metadata unavailable: ${1}"
+            return 1
+          }
+          github_metadata_request() {
+            local path="${1:-}"
+            local body=""
+            if [ -z "${GH_TOKEN:-}" ] || [ -z "${path}" ]; then
+              return 1
+            fi
+            body="$(curl -fsS --max-time 15 --max-filesize 1048576 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/${path}" 2>/dev/null)" || return 1
+            printf '%s' "${body}"
+          }
+          resolve_published_commit() {
+            local tag="${1:-}"
+            local release_json=""
+            local target_commitish=""
+            local expected_prerelease="false"
+            local ref_json=""
+            local ref_record=""
+            local object_type=""
+            local object_sha=""
+            local tag_json=""
+            local tag_record=""
+            local peel_depth=0
+            local legacy_sha=""
+            local peeled_commit=""
+            resolved_commit=""
+            if [[ ! "${tag}" =~ ${tag_re} ]]; then
+              metadata_unavailable "invalid-release-tag"
+              return 1
+            fi
+            if [ -z "${GH_TOKEN:-}" ]; then
+              metadata_unavailable "github-token-missing"
+              return 1
+            fi
+            if [[ "${tag%%+*}" == *-* ]]; then
+              expected_prerelease="true"
+            fi
+            release_json="$(github_metadata_request "repos/digitalygo/fake-filesystem-for-agents/releases/tags/${tag}")" || {
+              metadata_unavailable "release-metadata-request-failed"
+              return 1
+            }
+            target_commitish="$(printf '%s' "${release_json}" | jq -er --arg tag "${tag}" --argjson prerelease "${expected_prerelease}" '
+              def valid_timestamp:
+                type == "string"
+                and length <= 64
+                and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$")
+                and (try (
+                  (if endswith("Z") then sub("\\.[0-9]+Z$"; "Z") | strptime("%Y-%m-%dT%H:%M:%SZ")
+                   else sub("\\.[0-9]+"; "") | strptime("%Y-%m-%dT%H:%M:%S%z") end)
+                  | length == 8
+                ) catch false);
+              def valid_target:
+                type == "string"
+                and length > 0
+                and length <= 255
+                and test("^[^[:space:][:cntrl:]]+$")
+                and ((test("^[0-9a-fA-F]{40}$") | not) or test("^[0-9a-f]{40}$"));
+              if type == "object"
+                 and .tag_name == $tag
+                 and (.id | type == "number" and . == floor and . >= 1)
+                 and (.draft == false)
+                 and (.prerelease | type == "boolean")
+                 and (.prerelease == $prerelease)
+                 and (.published_at | valid_timestamp)
+                 and (.target_commitish | valid_target)
+              then .target_commitish
+              else error("invalid-release-metadata") end
+            ' 2>/dev/null)" || {
+              metadata_unavailable "release-metadata-invalid"
+              return 1
+            }
+            ref_json="$(github_metadata_request "repos/digitalygo/fake-filesystem-for-agents/git/ref/tags/${tag}")" || {
+              metadata_unavailable "tag-reference-request-failed"
+              return 1
+            }
+            ref_record="$(printf '%s' "${ref_json}" | jq -er --arg tag "${tag}" '
+              if type == "object"
+                 and .ref == ("refs/tags/" + $tag)
+                 and (.object | type == "object")
+                 and (.object.type == "commit" or .object.type == "tag")
+                 and (.object.sha | type == "string" and test("^[0-9a-f]{40}$"))
+              then [.object.type, .object.sha] | @tsv
+              else error("invalid-tag-reference") end
+            ' 2>/dev/null)" || {
+              metadata_unavailable "tag-reference-invalid"
+              return 1
+            }
+            IFS=$'\t' read -r object_type object_sha <<< "${ref_record}"
+            while [ "${object_type}" = "tag" ]; do
+              if [ "${peel_depth}" -ge 4 ]; then
+                metadata_unavailable "tag-peel-depth-exceeded"
+                return 1
+              fi
+              tag_json="$(github_metadata_request "repos/digitalygo/fake-filesystem-for-agents/git/tags/${object_sha}")" || {
+                metadata_unavailable "tag-peel-request-failed"
+                return 1
+              }
+              tag_record="$(printf '%s' "${tag_json}" | jq -er '
+                if type == "object"
+                   and (.object | type == "object")
+                   and (.object.type == "commit" or .object.type == "tag")
+                   and (.object.sha | type == "string" and test("^[0-9a-f]{40}$"))
+                then [.object.type, .object.sha] | @tsv
+                else error("invalid-tag-object") end
+              ' 2>/dev/null)" || {
+                metadata_unavailable "tag-peel-invalid"
+                return 1
+              }
+              IFS=$'\t' read -r object_type object_sha <<< "${tag_record}"
+              peel_depth=$((peel_depth + 1))
+            done
+            if [ "${object_type}" != "commit" ]; then
+              metadata_unavailable "tag-target-not-commit"
+              return 1
+            fi
+            peeled_commit="${object_sha}"
+            case "${tag}" in
+              v1.0.0) legacy_sha="5bc94bfffb1f0ec0d1e467beef15433216ba309b" ;;
+              v1.0.0-alpha.1) legacy_sha="5bc94bfffb1f0ec0d1e467beef15433216ba309b" ;;
+              v1.1.0-alpha.1) legacy_sha="c4bd5b621f4bc6fa96bdb5ce44e2a09068131d81" ;;
+              v1.1.0-alpha.2) legacy_sha="d446afa866b6ddd7754617307cdbcd351d46e25b" ;;
+              v1.1.0-alpha.3) legacy_sha="688a99b722fe8825968fc0472293b602dc8a3f6f" ;;
+              v1.1.0-alpha.4) legacy_sha="82f727638090c4aaa2bce874633de827b33a9385" ;;
+              v1.1.0-alpha.5) legacy_sha="2704a3f5d3f829b62f91fc9393617e71ede71e2b" ;;
+              v1.1.0-alpha.6) legacy_sha="b46c1c6fc7dfb667a7ba3d55938384a871c7ce62" ;;
+              v1.1.0-alpha.7) legacy_sha="96e9cfdc453f766fd4a982775000543bc6dcaa56" ;;
+            esac
+            if [ -n "${legacy_sha}" ] && [ "${peeled_commit}" != "${legacy_sha}" ]; then
+              metadata_unavailable "legacy-tag-commit-mismatch"
+              return 1
+            fi
+            if [[ "${target_commitish}" =~ ^[0-9a-f]{40}$ ]]; then
+              if [ "${target_commitish}" != "${peeled_commit}" ]; then
+                metadata_unavailable "release-target-commit-mismatch"
+                return 1
+              fi
+              resolved_commit="${target_commitish}"
+              echo "KChat notification commit metadata verified from published release target for ${tag}"
+            else
+              if [ -z "${legacy_sha}" ]; then
+                metadata_unavailable "unreviewed-branch-target"
+                return 1
+              fi
+              resolved_commit="${legacy_sha}"
+              echo "KChat notification commit metadata verified from reviewed legacy release inventory for ${tag}"
+            fi
+            return 0
+          }
+          VALIDATE_RESULT="$(safe_result "${VALIDATE_RESULT:-}")"
+          BUILD_SCAN_RESULT="$(safe_result "${BUILD_SCAN_RESULT:-}")"
+          PROMOTE_RESULT="$(safe_result "${PROMOTE_RESULT:-}")"
+          DISPATCH_RESULT="$(safe_result "${DISPATCH_RESULT:-}")"
+          outcome="failed"
+          emoji="❌"
+          if [ "${VALIDATE_RESULT}" = "success" ] && [ "${BUILD_SCAN_RESULT}" = "success" ] && [ "${PROMOTE_RESULT}" = "success" ] && [ "${DISPATCH_RESULT}" = "success" ] && [ "${UPSTREAM_CONCLUSION:-}" = "success" ]; then
+            outcome="success"
+            emoji="✅"
+          fi
+          request_valid=0
+          request_event=""
+          request_tag=""
+          request_sha=""
+          resolved_commit=""
+          upstream_identity_ok=1
+          if [ "${UPSTREAM_WORKFLOW_ID:-}" != "337255950" ]; then upstream_identity_ok=0; fi
+          if [ "${UPSTREAM_NAME:-}" != "Docker publish" ]; then upstream_identity_ok=0; fi
+          if [ "${UPSTREAM_REPOSITORY:-}" != "digitalygo/fake-filesystem-for-agents" ]; then upstream_identity_ok=0; fi
+          if [ "${UPSTREAM_REPOSITORY_ID:-}" != "1274268511" ]; then upstream_identity_ok=0; fi
+          if [[ ! "${UPSTREAM_RUN_ID:-}" =~ ^[1-9][0-9]*$ ]]; then upstream_identity_ok=0; fi
+          if [[ ! "${UPSTREAM_SHA:-}" =~ ${sha_re} ]]; then upstream_identity_ok=0; fi
+          if [ "${upstream_identity_ok}" = "1" ] && [ -n "${UPSTREAM_EVENT:-}" ] && [ -n "${UPSTREAM_SHA:-}" ] && [[ "${UPSTREAM_SHA}" =~ ${sha_re} ]] && [ -n "${UPSTREAM_DISPLAY_TITLE:-}" ] && [ "${#UPSTREAM_DISPLAY_TITLE}" -le 255 ] && [[ "${UPSTREAM_DISPLAY_TITLE}" =~ ${display_re} ]]; then
+            read -r title_event title_tag title_sha _extra <<< "${UPSTREAM_DISPLAY_TITLE}"
+            if [ "${title_event}" = "${UPSTREAM_EVENT}" ]; then
+              if [ "${UPSTREAM_EVENT}" = "release" ]; then
+                request_path_ok=1
+                if [ "${UPSTREAM_BRANCH:-}" != "${title_tag}" ]; then request_path_ok=0; fi
+                case "${UPSTREAM_PATH:-}" in
+                  ".github/workflows/docker-publish.yml"|".github/workflows/docker-publish.yml@${title_tag}"|".github/workflows/docker-publish.yml@refs/tags/${title_tag}") ;;
+                  *) request_path_ok=0 ;;
+                esac
+                if [ "${request_path_ok}" = "1" ] && [ -n "${title_sha}" ] && [ "${title_sha}" = "${UPSTREAM_SHA}" ]; then
+                  request_valid=1
+                  request_event="release"
+                  request_tag="${title_tag}"
+                  request_sha="${title_sha}"
+                fi
+              else
+                request_branch_ok=1
+                if [[ ! "${UPSTREAM_BRANCH:-}" =~ ${branch_re} ]]; then request_branch_ok=0; fi
+                case "${UPSTREAM_BRANCH:-}" in
+                  ""|/*|*/|*..*|*//*) request_branch_ok=0 ;;
+                esac
+                if [ "${request_branch_ok}" = "1" ]; then
+                  case "${UPSTREAM_PATH:-}" in
+                    ".github/workflows/docker-publish.yml"|".github/workflows/docker-publish.yml@${UPSTREAM_BRANCH:-}"|".github/workflows/docker-publish.yml@refs/heads/${UPSTREAM_BRANCH:-}") ;;
+                    *) request_branch_ok=0 ;;
+                  esac
+                fi
+                if [ "${request_branch_ok}" = "1" ] && { [ -z "${title_sha}" ] || [ "${title_sha}" = "${UPSTREAM_SHA}" ]; }; then
+                  request_valid=1
+                  request_event="workflow_dispatch"
+                  request_tag="${title_tag}"
+                fi
+              fi
+            fi
+          fi
+          output_tag="${RELEASE_TAG:-}"
+          output_branch="${BRANCH:-}"
+          output_sha="${COMMIT_SHA:-}"
+          RELEASE_TAG="unavailable"
+          BRANCH="unavailable"
+          COMMIT_SHA="unavailable"
+          if [ -n "${output_tag}" ] && [ "${#output_tag}" -le 255 ] && [[ "${output_tag}" =~ ${tag_re} ]]; then
+            RELEASE_TAG="${output_tag}"
+          elif [ "${request_valid}" = "1" ]; then
+            RELEASE_TAG="${request_tag}"
+          fi
+          if [ "${VALIDATE_RESULT}" = "success" ] && [ -n "${output_sha}" ] && [[ "${output_sha}" =~ ${sha_re} ]]; then
+            COMMIT_SHA="${output_sha}"
+          elif [ "${request_valid}" = "1" ] && [ "${RELEASE_TAG}" = "${request_tag}" ]; then
+            if resolve_published_commit "${request_tag}"; then
+              if [ "${request_event}" = "release" ] && [ "${resolved_commit}" != "${request_sha}" ]; then
+                metadata_unavailable "release-event-commit-mismatch" || true
+              else
+                COMMIT_SHA="${resolved_commit}"
+              fi
+            fi
+          fi
+          if [[ "${output_branch}" =~ ^(main|alpha|beta|dev)$ ]]; then
+            BRANCH="${output_branch}"
+          fi
+          repository="unavailable"
+          if [ "${GITHUB_REPOSITORY:-}" = "digitalygo/fake-filesystem-for-agents" ] && { [ -z "${REPOSITORY:-}" ] || [ "${REPOSITORY}" = "digitalygo/fake-filesystem-for-agents" ]; } && { [ -z "${REPOSITORY_ID:-}" ] || [ "${REPOSITORY_ID}" = "1274268511" ]; }; then
+            repository="digitalygo/fake-filesystem-for-agents"
+          fi
+          status_text=""
+          for component in api migrate converter; do
+            case "${component}" in
+              api) component_ref="${API_REF:-}" ;;
+              migrate) component_ref="${MIGRATE_REF:-}" ;;
+              converter) component_ref="${CONVERTER_REF:-}" ;;
+            esac
+            component_ref="$(safe_reference "${component}" "${component_ref}")"
+            component_status="not run"
+            if [ -f "status/status-${component}.json" ]; then
+              component_outcome="$(jq -r .status "status/status-${component}.json" 2>/dev/null || echo 'unknown')"
+              case "${component_outcome}" in
+                success|failure|cancelled|skipped) ;;
+                *) component_outcome="unknown" ;;
+              esac
+              if [ "${component_outcome}" = "success" ]; then
+                component_status="success (${component_ref:-scanned})"
+              else
+                failed_step="$(jq -r 'to_entries[] | select(.key != "component" and .key != "status" and .value == "failure") | .key' "status/status-${component}.json" 2>/dev/null | while IFS= read -r key; do case "${key}" in build|digest|scan|evidence|evidence_upload) printf '%s\n' "${key}" ;; esac; done | tr '\n' ',' | sed 's/,$//' || true)"
+                component_status="failed (${failed_step:-${component_outcome}})"
+              fi
+            elif [ -n "${component_ref}" ]; then
+              component_status="success (${component_ref})"
+            elif [ "${BUILD_SCAN_RESULT}" != "success" ]; then
+              component_status="failed or missing"
+            fi
+            status_text="${status_text}${status_text:+; }${component}: ${component_status}"
+          done
+
+          text="${emoji} Docker publish ${outcome} for ${repository} ${RELEASE_TAG} (${BRANCH}) at ${COMMIT_SHA}: validate=${VALIDATE_RESULT} build-scan=${BUILD_SCAN_RESULT} promote=${PROMOTE_RESULT} dispatch=${DISPATCH_RESULT}; ${status_text}"
+          payload="$(jq -n --arg text "${text}" '{text: $text}')"
+          code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
+            -H "Content-Type: application/json" \
+            -d "${payload}" \
+            "${KCHAT_WEBHOOK_URL}" || true)"
+          if [ "${code}" != "200" ] && [ "${code}" != "201" ] && [ "${code}" != "204" ]; then
+            echo "::warning::KChat notification delivery failed with HTTP ${code:-network error}; continuing"
+          fi

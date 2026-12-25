@@ -1,0 +1,103 @@
+{
+  "version": 1,
+  "repository": "digitalygo/fake-filesystem-for-agents",
+  "default_branch": "alpha",
+  "platform": "linux/amd64",
+  "rationale": "Only the alpha channel currently has shipped GHCR images. The alpha alias and immutable version plus 12-character SHA pins resolve to the promoted v1.1.0-alpha.6 release; the published v1.1.0-alpha.7 and v1.1.0-alpha.5 GitHub releases were never promoted to GHCR and are not shipped. The reviewed scope covers the current promoted alpha release and the documented rollback v1.1.0-alpha.3 on all three linux/amd64 images. Previously shipped alpha v1.1.0-alpha.2 and v1.1.0-alpha.4 are explicitly tracked as retired and intentionally unsupported outside current and approved rollback coverage. Each reviewed source is bound to the expected linux/amd64 SHA256 digest for every component so coherent tag replacement fails closed. Active channel discovery compares published release revisions and exact version plus immutable tags against this inventory so a newly promoted unreviewed or partial release fails operationally. No stable artifact is invented.",
+  "coverage": {
+    "supported": [
+      "alpha current promoted release v1.1.0-alpha.6: alias tag alpha, version tag 1.1.0-alpha.6, immutable pin 1.1.0-alpha.6-b46c1c6fc7df, source commit b46c1c6fc7dfb667a7ba3d55938384a871c7ce62, on api, migrate and converter linux/amd64 images, bound to the reviewed expected linux/amd64 SHA256 digest per component",
+      "alpha documented rollback v1.1.0-alpha.3: version tag 1.1.0-alpha.3, immutable pin 1.1.0-alpha.3-688a99b722fe, source commit 688a99b722fe8825968fc0472293b602dc8a3f6f, on api, migrate and converter linux/amd64 images, bound to the reviewed expected linux/amd64 SHA256 digest per component",
+      "active-channel published-release discovery: every supported branch is checked for exact version and immutable tags per component on published releases, and unreviewed, partial, mismatched or undiscoverable releases fail operationally while retaining reviewed findings"
+    ],
+    "limitations": [
+      "v1.1.0-alpha.7 and v1.1.0-alpha.5 have published GitHub releases but no promoted GHCR images and are intentionally outside the shipped inventory.",
+      "v1.1.0-alpha.2 and v1.1.0-alpha.4 are reviewed retired alpha generations intentionally outside current and approved rollback support; they are ignored only when the authoritative release revision matches the retired record.",
+      "No dev, beta or main stable container artifacts exist yet; those conditional channel entries remain inactive until a legitimate release and coherent linux/amd64 tags exist on all three images.",
+      "Coverage is limited to immutable linux/amd64 image manifests and the OS and Go runtime packages Trivy detects in those images; unsupported package ecosystems or missing expected OS or Go packages fail operationally instead of being reported clean."
+    ]
+  },
+  "components": {
+    "api": {
+      "image": "ghcr.io/digitalygo/fake-filesystem-for-agents-api",
+      "binary": "usr/local/bin/api"
+    },
+    "migrate": {
+      "image": "ghcr.io/digitalygo/fake-filesystem-for-agents-migrate",
+      "binary": "usr/local/bin/migrate"
+    },
+    "converter": {
+      "image": "ghcr.io/digitalygo/fake-filesystem-for-agents-converter",
+      "binary": "usr/local/bin/converter"
+    }
+  },
+  "channels": [
+    {
+      "branch": "alpha",
+      "status": "active",
+      "sources": [
+        {
+          "id": "alpha-current",
+          "kind": "channel",
+          "release_tag": "v1.1.0-alpha.6",
+          "version": "1.1.0-alpha.6",
+          "source_sha": "b46c1c6fc7dfb667a7ba3d55938384a871c7ce62",
+          "alias_tag": "alpha",
+          "version_tag": "1.1.0-alpha.6",
+          "immutable_tag": "1.1.0-alpha.6-b46c1c6fc7df",
+          "expected_digests": {
+            "api": "sha256:3162dab9986e7a05fde6330878b791f2edf84f089cdbc70a59930643e4cca838",
+            "migrate": "sha256:9aedd9af9a004b3764cd54708e2262533e7b4bdc8f69e102226390a63e116bf6",
+            "converter": "sha256:7cb079768059c34e866da000c895ccc0fcb67d80d1794433c2a7db20da588d8b"
+          },
+          "legacy_missing_container_version": true
+        },
+        {
+          "id": "alpha-rollback-v1.1.0-alpha.3",
+          "kind": "pinned",
+          "release_tag": "v1.1.0-alpha.3",
+          "version": "1.1.0-alpha.3",
+          "source_sha": "688a99b722fe8825968fc0472293b602dc8a3f6f",
+          "alias_tag": null,
+          "version_tag": "1.1.0-alpha.3",
+          "immutable_tag": "1.1.0-alpha.3-688a99b722fe",
+          "expected_digests": {
+            "api": "sha256:c11141ec21a9013b88bd416f417585686674be88665fb9686ffd475ea405eb89",
+            "migrate": "sha256:995b12d0e4b0a78f603959655d84b347d970a2be72f381663ed10d5a69ec747b",
+            "converter": "sha256:8c5945570fa11df13c91eeb84684f04e30c243d6e711991191c39d9069217d7e"
+          },
+          "legacy_missing_container_version": true
+        }
+      ],
+      "retired": [
+        {
+          "version": "1.1.0-alpha.2",
+          "release_tag": "v1.1.0-alpha.2",
+          "source_sha": "d446afa866b6ddd7754617307cdbcd351d46e25b",
+          "reason": "Previously shipped alpha v1.1.0-alpha.2 is intentionally retired and outside current and approved rollback support."
+        },
+        {
+          "version": "1.1.0-alpha.4",
+          "release_tag": "v1.1.0-alpha.4",
+          "source_sha": "82f727638090c4aaa2bce874633de827b33a9385",
+          "reason": "Previously shipped alpha v1.1.0-alpha.4 is intentionally retired and outside current and approved rollback support."
+        }
+      ]
+    },
+    {
+      "branch": "dev",
+      "status": "conditional",
+      "requirement": "Activate only after a legitimate dev release is published from branch dev and coherent linux/amd64 version, 12-character SHA pin and dev tags exist on all three images."
+    },
+    {
+      "branch": "beta",
+      "status": "conditional",
+      "requirement": "Activate only after a legitimate beta release is published from branch beta and coherent linux/amd64 version, 12-character SHA pin and beta tags exist on all three images."
+    },
+    {
+      "branch": "main",
+      "status": "conditional",
+      "requirement": "Activate only after a legitimate stable release is published from branch main and coherent linux/amd64 version, 12-character SHA pin and latest alias tags exist on all three images."
+    }
+  ]
+}

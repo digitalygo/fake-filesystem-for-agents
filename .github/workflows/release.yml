@@ -1,197 +1,206 @@
 name: Automated Release
 
 on:
-  push:
-    branches: [alpha, main]
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+    branches: [dev, alpha, beta, main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   release:
     name: Release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
-    if: ${{ github.ref_protected && !contains(github.event.head_commit.message, 'skip ci') }}
-
+    if: ${{ github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_commit != null && !contains(github.event.workflow_run.head_commit.message, '[skip ci]') }}
     steps:
+      - name: Preflight hosted runner prerequisites
+        id: preflight
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+          EVENT_NAME: ${{ github.event_name }}
+          FAMILY: ${{ runner.environment }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          [[ "${REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Release requires canonical repository digitalygo/fake-filesystem-for-agents'; exit 1; }
+          [[ "${REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Release requires the canonical repository id'; exit 1; }
+          [[ "${VISIBILITY}/${REPOSITORY_PRIVATE}" == "public/false" ]] || { echo '::error::Release requires the public repository'; exit 1; }
+          [[ "${EVENT_NAME}" == "workflow_run" ]] || { echo '::error::Release supports only workflow_run events'; exit 1; }
+          [[ "${FAMILY}" == "github-hosted" ]] || { echo '::error::Release requires compatible GitHub-hosted runners'; exit 1; }
+          [[ "${RUNNER_OS}" == "Linux" && "${RUNNER_ARCH}" == "X64" && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || { echo '::error::Release requires a Linux X64 runner'; exit 1; }
+          [[ "${EUID}" -ne 0 ]] || { echo '::error::Release requires a non-root runner user'; exit 1; }
+          for tool in bash curl git ln mkdir mktemp mv readlink rm sha256sum tar uname; do
+            command -v "${tool}" >/dev/null 2>&1 || { echo "::error::Release missing host prerequisite: ${tool}"; exit 1; }
+          done
+          git --version
+          [[ -s /etc/ssl/certs/ca-certificates.crt ]] || { echo '::error::Release requires trusted system TLS certificates'; exit 1; }
+
+      - name: Verify trusted release request
+        id: guard
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          UPSTREAM_NAME: ${{ github.event.workflow_run.name }}
+          UPSTREAM_PATH: ${{ github.event.workflow_run.path }}
+          UPSTREAM_EVENT: ${{ github.event.workflow_run.event }}
+          UPSTREAM_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          UPSTREAM_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          UPSTREAM_REPOSITORY_ID: ${{ github.event.workflow_run.head_repository.id }}
+          UPSTREAM_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          UPSTREAM_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "${REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Release requires canonical repository digitalygo/fake-filesystem-for-agents'; exit 1; }
+          [[ "${REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Release requires the canonical repository id'; exit 1; }
+          [[ "${DEFAULT_BRANCH}" == "alpha" ]] || { echo '::error::Release requires trusted default branch alpha'; exit 1; }
+          [[ "${REF_TYPE}" == "branch" && "${REF}" == "refs/heads/alpha" ]] || { echo '::error::Release requires the trusted default alpha workflow ref'; exit 1; }
+          [[ "${WORKFLOW_NAME}" == "Automated Release" ]] || { echo '::error::Release is running from an unexpected workflow definition'; exit 1; }
+          [[ "${WORKFLOW_REF}" == "digitalygo/fake-filesystem-for-agents/.github/workflows/release.yml@refs/heads/alpha" ]] || { echo '::error::Release requires the trusted default alpha release workflow source'; exit 1; }
+          [[ "${WORKFLOW_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Release requires exact github.workflow_sha commit'; exit 1; }
+          [[ "${UPSTREAM_NAME}" == "ci" ]] || { echo '::error::Release requires upstream ci workflow'; exit 1; }
+          [[ "${UPSTREAM_EVENT}" == "push" ]] || { echo '::error::Release requires an upstream push event'; exit 1; }
+          [[ "${UPSTREAM_CONCLUSION}" == "success" ]] || { echo '::error::Release requires a successful upstream ci run'; exit 1; }
+          [[ "${UPSTREAM_REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Release requires canonical upstream source repository'; exit 1; }
+          [[ "${UPSTREAM_REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Release requires the canonical upstream source repository id'; exit 1; }
+          case "${UPSTREAM_BRANCH}" in
+            dev|alpha|beta|main) ;;
+            *) echo '::error::Release requires an allowed releasing branch (dev, alpha, beta, main)'; exit 1 ;;
+          esac
+          case "${UPSTREAM_PATH}" in
+            ".github/workflows/ci.yml"|".github/workflows/ci.yml@${UPSTREAM_BRANCH}"|".github/workflows/ci.yml@refs/heads/${UPSTREAM_BRANCH}") ;;
+            *) echo '::error::Release requires upstream workflow path .github/workflows/ci.yml'; exit 1 ;;
+          esac
+          [[ "${UPSTREAM_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Release requires exact upstream release commit SHA'; exit 1; }
+          printf 'branch=%s\n' "${UPSTREAM_BRANCH}" >> "${GITHUB_OUTPUT}"
+          printf 'sha=%s\n' "${UPSTREAM_SHA}" >> "${GITHUB_OUTPUT}"
+
       - name: Require release token
         env:
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
-          if [[ -z "$RELEASE_TOKEN" ]]; then
+          set -euo pipefail
+          if [[ -z "${RELEASE_TOKEN:-}" ]]; then
             echo "::error::RELEASE_TOKEN is required for release publication"
             exit 1
           fi
 
-      - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+      - name: Check out exact release commit as data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ steps.guard.outputs.sha }}
+          path: release-source
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch release notes
-        env:
-          READ_TOKEN: ${{ github.token }}
-        run: |
-          read_auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$READ_TOKEN" | base64 -w0)"
-          git -c http.https://github.com/.extraheader="$read_auth_header" fetch --force origin '+refs/notes/semantic-release-*:refs/notes/semantic-release-*'
-          git -c http.https://github.com/.extraheader="$read_auth_header" fetch --force origin '+refs/notes/semantic-release:refs/notes/semantic-release' || true
-
-      - name: Normalize semantic-release notes
-        shell: python3 {0}
-        env:
-          GIT_AUTHOR_NAME: github-actions[bot]
-          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
-          GIT_COMMITTER_NAME: github-actions[bot]
-          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
-        run: |
-          import subprocess, json, sys
-
-          SUFFIXED_HEADROOM = 20
-          MAX_NOTES_PER_REF = 5000
-          MAX_TOTAL_NOTES = 50000
-          MAX_BLOB_SIZE = 10240
-          ALLOWED_CHANNELS = {None, 'alpha', 'beta', 'dev'}
-          CHANNEL_ORDER = {None: 0, 'alpha': 1, 'beta': 2, 'dev': 3}
-
-          def git(*args):
-              p = subprocess.run(['git'] + list(args), capture_output=True, encoding='utf-8', errors='replace')
-              return p.stdout.strip(), p.stderr.strip(), p.returncode
-
-          refs_out, _, _ = git('for-each-ref', '--format=%(refname)', 'refs/notes/semantic-release-*')
-          suffixed = [r for r in refs_out.splitlines() if r]
-
-          tags_out, _, _ = git('tag', '--list', 'v*')
-          valid_tags = set(t.strip() for t in tags_out.splitlines() if t.strip())
-
-          expected_max = len(valid_tags) + SUFFIXED_HEADROOM
-          if len(suffixed) > expected_max:
-              print(f"::error::too many suffixed refs: {len(suffixed)} (expected at most {expected_max} based on {len(valid_tags)} local release tags + {SUFFIXED_HEADROOM} headroom)")
-              sys.exit(1)
-
-          valid_suffixed = []
-          for ref in suffixed:
-              suffix = ref.replace('refs/notes/semantic-release-', '')
-              if suffix in valid_tags:
-                  valid_suffixed.append(ref)
-              else:
-                  print(f"::warning::ignoring note ref {ref}: no matching local tag '{suffix}' found")
-
-          if not valid_suffixed:
-              print("No suffixed note refs with matching tags found; nothing to normalize")
-              sys.exit(0)
-
-          print(f"Found {len(valid_suffixed)} suffixed note ref(s) with matching tags to normalize")
-
-          all_notes = []
-          for ref in valid_suffixed:
-              short = ref.replace('refs/notes/', '', 1)
-              notes_out, notes_err, rc = git('notes', f'--ref={short}', 'list')
-              if rc != 0:
-                  print(f"::warning::git notes list failed for {ref}: {notes_err}")
-                  continue
-              if not notes_out:
-                  continue
-              lines = notes_out.splitlines()
-              if len(lines) > MAX_NOTES_PER_REF:
-                  print(f"::error::too many notes in {ref}: {len(lines)} (max {MAX_NOTES_PER_REF})")
-                  sys.exit(1)
-              all_notes.append((ref, short, lines))
-
-          total_notes = sum(len(lines) for _, _, lines in all_notes)
-          if total_notes > MAX_TOTAL_NOTES:
-              print(f"::error::total notes across all refs ({total_notes}) exceeds MAX_TOTAL_NOTES ({MAX_TOTAL_NOTES})")
-              sys.exit(1)
-
-          print(f"Processing {total_notes} note(s) across {len(all_notes)} ref(s)")
-
-          commit_channels = {}
-          for ref, short, lines in all_notes:
-              for line in lines:
-                  parts = line.split()
-                  if len(parts) < 2:
-                      continue
-                  blob_sha, commit_sha = parts[0], parts[1]
-                  size_out, _, rc_size = git('cat-file', '-s', blob_sha)
-                  if rc_size != 0:
-                      continue
-                  try:
-                      blob_size = int(size_out)
-                  except ValueError:
-                      continue
-                  if blob_size > MAX_BLOB_SIZE:
-                      print(f"::warning::skipping oversized blob {blob_sha} ({blob_size} bytes)")
-                      continue
-                  content, _, rc2 = git('cat-file', '-p', blob_sha)
-                  if rc2 != 0:
-                      continue
-                  if len(content) > MAX_BLOB_SIZE:
-                      print(f"::warning::skipping oversized blob content {blob_sha} ({len(content)} bytes)")
-                      continue
-                  try:
-                      data = json.loads(content)
-                      if not isinstance(data, dict):
-                          continue
-                      channels = data.get('channels', [])
-                      if isinstance(channels, list):
-                          valid_channels = {c for c in channels if c in ALLOWED_CHANNELS}
-                          if valid_channels:
-                              commit_channels.setdefault(commit_sha, set()).update(valid_channels)
-                  except (json.JSONDecodeError, TypeError):
-                      continue
-
-          if not commit_channels:
-              print("No notes with valid channels found; skipping normalization")
-              sys.exit(0)
-
-          canonical_present = False
-          for commit in list(commit_channels.keys()):
-              show_out, _, rc = git('notes', '--ref=semantic-release', 'show', commit)
-              if rc == 0 and show_out:
-                  canonical_present = True
-                  try:
-                      existing = json.loads(show_out)
-                      if not isinstance(existing, dict):
-                          continue
-                      existing_channels = existing.get('channels', [])
-                      if isinstance(existing_channels, list):
-                          valid_existing = {c for c in existing_channels if c in ALLOWED_CHANNELS}
-                          commit_channels[commit].update(valid_existing)
-                  except (json.JSONDecodeError, TypeError):
-                      pass
-
-          if canonical_present:
-              print("Merged existing canonical note channels")
-
-          print(f"Merging channels for {len(commit_channels)} commit(s)")
-
-          for commit, channels in sorted(commit_channels.items()):
-              sorted_channels = sorted(channels, key=lambda c: CHANNEL_ORDER.get(c, 99))
-              merged = json.dumps({'channels': sorted_channels}, sort_keys=True)
-              _, err, rc = git('notes', '--ref=semantic-release', 'add', '-f', '-m', merged, commit)
-              if rc != 0:
-                  print(f"::error::failed to add merged note for {commit}: {err}")
-                  sys.exit(1)
-
-          print(f"Wrote merged notes to refs/notes/semantic-release")
-
-          for ref in valid_suffixed:
-              _, err, rc = git('update-ref', '-d', f'{ref}')
-              if rc != 0:
-                  print(f"::warning::could not delete {ref}: {err}")
-              else:
-                  print(f"Deleted {ref}")
-
-          print("Normalization complete")
-
-      - name: Semantic Release
-        uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6
+      - name: Check out trusted workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          semantic_version: '25.0.2'
+          ref: ${{ github.workflow_sha }}
+          path: .trusted-automation
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify trusted workflow source and exact release checkout
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          RELEASE_BRANCH: ${{ steps.guard.outputs.branch }}
+          RELEASE_SHA: ${{ steps.guard.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ -f .trusted-automation/.github/scripts/release.py && ! -L .trusted-automation/.github/scripts/release.py ]] || { echo '::error::Release requires trusted .trusted-automation/.github/scripts/release.py'; exit 1; }
+          [[ -f .trusted-automation/.github/scripts/release_model.py && ! -L .trusted-automation/.github/scripts/release_model.py ]] || { echo '::error::Release requires trusted .trusted-automation/.github/scripts/release_model.py'; exit 1; }
+          [[ -f .trusted-automation/.github/actions/setup-python/action.yml && ! -L .trusted-automation/.github/actions/setup-python/action.yml ]] || { echo '::error::Release requires trusted .trusted-automation/.github/actions/setup-python/action.yml'; exit 1; }
+          [[ -f .trusted-automation/.github/actions/setup-python/setup-python.sh && ! -L .trusted-automation/.github/actions/setup-python/setup-python.sh ]] || { echo '::error::Release requires trusted .trusted-automation/.github/actions/setup-python/setup-python.sh'; exit 1; }
+          actual_trusted="$(git -C .trusted-automation rev-parse HEAD)"
+          [[ "${actual_trusted}" == "${WORKFLOW_SHA}" ]] || { echo "::error::trusted workflow source ${actual_trusted} does not match workflow commit ${WORKFLOW_SHA}"; exit 1; }
+          [[ "$(git -C release-source rev-parse HEAD)" == "${RELEASE_SHA}" ]] || { echo "::error::release checkout does not match upstream commit ${RELEASE_SHA}"; exit 1; }
+          [[ "$(git -C release-source rev-parse --is-shallow-repository)" == "false" ]] || { echo '::error::release checkout requires complete history and tags'; exit 1; }
+          [[ -z "$(git -C release-source status --porcelain)" ]] || { echo '::error::release checkout has unexpected local changes'; exit 1; }
+          git -C release-source fetch --no-tags origin refs/heads/alpha:refs/remotes/origin/alpha || { echo '::error::failed to fetch default branch alpha'; exit 1; }
+          git -C release-source cat-file -e "${WORKFLOW_SHA}^{commit}" || { echo '::error::trusted workflow commit is missing from repository history'; exit 1; }
+          git -C release-source merge-base --is-ancestor "${WORKFLOW_SHA}" refs/remotes/origin/alpha || { echo '::error::trusted workflow commit is not reachable from default branch alpha'; exit 1; }
+          git -C release-source fetch --no-tags origin "refs/heads/${RELEASE_BRANCH}:refs/remotes/origin/${RELEASE_BRANCH}" || { echo '::error::failed to fetch release branch'; exit 1; }
+          git -C release-source merge-base --is-ancestor "${RELEASE_SHA}" "refs/remotes/origin/${RELEASE_BRANCH}" || { echo "::error::release commit ${RELEASE_SHA} is not reachable from branch ${RELEASE_BRANCH}"; exit 1; }
+          branch_head="$(git -C release-source rev-parse "refs/remotes/origin/${RELEASE_BRANCH}")"
+          if [[ "${RELEASE_SHA}" != "${branch_head}" ]]; then
+            echo "::notice::Release request ${RELEASE_SHA} is superseded by branch ${RELEASE_BRANCH} head ${branch_head}; stale requests are skipped before publication"
+          fi
+
+      - name: Set up Python
+        id: setup-python
+        uses: ./.trusted-automation/.github/actions/setup-python
+        env:
+          AGENT_TOOLSDIRECTORY: ${{ runner.temp }}/release-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          toolcache-root: ${{ runner.temp }}/release-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+          python-version: '3.13.12'
+          architecture: x64
+          check-latest: false
+          update-environment: 'true'
+
+      - name: Verify Python 3.13.12 runtime
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+          EXPECTED_PYTHON_ROOT: ${{ runner.temp }}/release-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import os
+          import ssl
+          import sys
+          from pathlib import Path
+
+          setup_python_path = os.environ.get("PYTHON_PATH", "")
+          expected_python_root = os.environ.get("EXPECTED_PYTHON_ROOT", "")
+          if not setup_python_path or not expected_python_root:
+              raise SystemExit("::error::setup-python python-path and expected job-scoped Python root are required")
+          setup_path = Path(setup_python_path)
+          expected_root_path = Path(expected_python_root)
+          selected_path = Path(sys.executable)
+          if not setup_path.is_absolute() or not expected_root_path.is_absolute() or not selected_path.is_absolute():
+              raise SystemExit("::error::Python runtime paths must be absolute")
+          try:
+              resolved_expected_root = expected_root_path.resolve(strict=True)
+              resolved_setup = setup_path.resolve(strict=True)
+              resolved_selected = selected_path.resolve(strict=True)
+          except OSError as error:
+              raise SystemExit(f"::error::Selected Python runtime cannot be resolved: {error}") from error
+          if not resolved_setup.is_relative_to(resolved_expected_root):
+              raise SystemExit("::error::setup-python python-path escapes the expected job-scoped Python root")
+          if not resolved_selected.is_relative_to(resolved_expected_root):
+              raise SystemExit("::error::Selected Python executable is outside the expected job-scoped Python root")
+          if resolved_selected != resolved_setup:
+              raise SystemExit(f"::error::Selected Python executable {resolved_selected} does not match setup-python python-path {resolved_setup}")
+          assert sys.version_info[:3] == (3, 13, 12), sys.version
+          assert ssl.create_default_context().get_ca_certs()
+          print("Python 3.13.12 ready")
+          PY
+
+      - name: Publish release
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_BRANCH: ${{ steps.guard.outputs.branch }}
+          RELEASE_REF: "refs/heads/${{ steps.guard.outputs.branch }}"
+          RELEASE_SHA: ${{ steps.guard.outputs.sha }}
+          RELEASE_WORKSPACE: ${{ github.workspace }}/release-source
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -I -B .trusted-automation/.github/scripts/release.py

@@ -82,12 +82,14 @@ The authoritative test and coverage entrypoint (`./scripts/coverage/run.sh`, inv
   - Merged repository-wide statement coverage (`coverage/cover.out`) reached `91.9%` against the `>= 90.0%` gate, independently confirmed with `go tool cover` on Go `1.26.9`.
 - `COVERAGE_ONLY=1 ./scripts/coverage/run.sh` is an explicit unit-only diagnostic mode. It does not run the feature layer and never satisfies or claims the `>= 90.0%` repository coverage gate.
 
-### Commit and branch push boundary (`[skip release]`)
+### Historical commit and branch push boundary during the semantic-release era (`[skip release]`)
 
-The user authorized committing and pushing to `alpha` and `main` after the passing reviews, without publishing new container images:
+At the time of the readiness release, the user authorized committing and pushing to `alpha` and `main` after the passing reviews, without publishing new container images. That authorization and its procedure are historical and describe the semantic-release pipeline active at that time:
 
-- Because pushes to protected `alpha` and `main` trigger `.github/workflows/release.yml` (`cycjimmy/semantic-release-action` / `semantic-release`), each planned commit message must include `[skip release]` so `semantic-release` skips tag and GitHub release creation, which in turn prevents `.github/workflows/docker-publish.yml` from building and publishing new GHCR images.
-- Do not use `[skip ci]`: `.github/workflows/ci.yml` must remain enabled on the pushed commits.
+- Because pushes to protected `alpha` and `main` triggered `.github/workflows/release.yml` (`cycjimmy/semantic-release-action` / `semantic-release`), each commit planned for that push included `[skip release]` so `semantic-release` skipped tag and GitHub release creation, which in turn prevented `.github/workflows/docker-publish.yml` from building and publishing new GHCR images.
+- `[skip ci]` was not used so `.github/workflows/ci.yml` remained enabled on the pushed commits.
+
+Current release automation no longer uses semantic-release; the live release and `[skip release]` behavior is documented in [`.github/ci-spec.md`](../.github/ci-spec.md) and `.github/workflows/release.yml`.
 
 ## Baseline and migration inventory (`v1.1.0-alpha.3` / `688a99b722fe8825968fc0472293b602dc8a3f6f`)
 
@@ -114,7 +116,7 @@ Execute the steps below only when each stage has explicit operator approval:
 
    Confirm that unit tests, containerized feature tests, flushed `GOCOVERDIR` binary counters, and merged repository-wide statement coverage pass the `>= 90.0%` gate (`COVERAGE_ONLY=1` is unit-only diagnostic mode and does not evaluate the gate). Because `tests/feature/run.sh` tears down its stack and volumes in its `EXIT` trap, do not run an extra `make down` against a shared local stack afterward.
 2. Inventory the actual deployed database migration state (`goose_db_version`) as a normal pre-deploy check when live database inspection is approved. Because this readiness patch adds no migrations beyond `v1.1.0-alpha.3` (`688a99b722fe8825968fc0472293b602dc8a3f6f`), do not require an unneeded migration run or prescribe reapplying `00004_managed_documents.sql` to roll out this fix.
-3. When image publication is explicitly authorized, trigger or run a non-skipped release through the repository pipeline (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, and `.github/workflows/docker-publish.yml`) so `api`, `migrate`, and `converter` are built, scanned with Trivy, and published as one coherent tag and digest set.
+3. When image publication is explicitly authorized, run or manually trigger a release through the repository pipeline (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `.github/workflows/trigger-build.yml` when an empty trigger commit is needed, and `.github/workflows/docker-publish.yml`) so `api`, `migrate`, and `converter` are built, scanned with Trivy, and published as one coherent tag and digest set. Current release markers and manual trigger behavior are documented in `.github/ci-spec.md`.
 4. Update `x-ffs-api-image`, `x-ffs-migrate-image`, and `x-ffs-converter-image` in `swarm/stacks/envai-aaas-alpha/docker-compose.yml` only after all three published tags and `@sha256:...` digests exist in GHCR. Verify that:
    - `READINESS_TIMEOUT` (`15s`) is strictly less than the API `healthcheck.timeout` (`20s`). If `READINESS_TIMEOUT` is increased for a specific environment, increase the API container `healthcheck.timeout` above the new value so the container runtime never kills `/readyz` before the `503` response is written.
    - Converter healthchecks remain unchanged.

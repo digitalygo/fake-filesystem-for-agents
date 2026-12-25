@@ -8,45 +8,63 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: trigger-release-${{ github.event.client_payload.run_id || github.sha }}
-  cancel-in-progress: true
-
 jobs:
-  trigger-release:
-    name: Trigger Release via Commit
+  request:
+    name: Request release trigger
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-
+    timeout-minutes: 5
     steps:
-      - name: Require release token
+      - name: Preflight hosted runner prerequisites
+        id: preflight
         env:
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+          EVENT_NAME: ${{ github.event_name }}
+          FAMILY: ${{ runner.environment }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
         run: |
-          if [[ -z "$RELEASE_TOKEN" ]]; then
-            echo "::error::RELEASE_TOKEN is required to push through branch protection"
+          set -euo pipefail
+          [[ "${REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::Trigger request requires canonical repository digitalygo/fake-filesystem-for-agents'; exit 1; }
+          [[ "${REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::Trigger request requires the canonical repository id'; exit 1; }
+          [[ "${VISIBILITY}/${REPOSITORY_PRIVATE}" == "public/false" ]] || { echo '::error::Trigger request requires the public repository'; exit 1; }
+          case "${EVENT_NAME}" in
+            repository_dispatch|workflow_dispatch) ;;
+            *) echo '::error::Trigger request supports only repository_dispatch and workflow_dispatch events'; exit 1 ;;
+          esac
+          [[ "${FAMILY}" == "github-hosted" ]] || { echo '::error::Trigger request requires compatible GitHub-hosted runners'; exit 1; }
+          [[ "${RUNNER_OS}" == "Linux" && "${RUNNER_ARCH}" == "X64" && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || { echo '::error::Trigger request requires a Linux X64 runner'; exit 1; }
+          [[ "${EUID}" -ne 0 ]] || { echo '::error::Trigger request requires a non-root runner user'; exit 1; }
+          for tool in bash git; do
+            command -v "${tool}" >/dev/null 2>&1 || { echo "::error::Trigger request missing host prerequisite: ${tool}"; exit 1; }
+          done
+          git --version
+          [[ -s /etc/ssl/certs/ca-certificates.crt ]] || { echo '::error::Trigger request requires trusted system TLS certificates'; exit 1; }
+
+      - name: Validate trigger request
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "repository_dispatch" ]]; then
+            :
+          elif [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            case "${REF_NAME}" in
+              dev|alpha|beta|main) ;;
+              *)
+                echo "::error::manual trigger branch '${REF_NAME}' is not a releasing branch (dev, alpha, beta, main)"
+                exit 1
+                ;;
+            esac
+            if [[ "${REF}" != "refs/heads/${REF_NAME}" ]]; then
+              echo "::error::manual trigger ref '${REF}' does not match branch '${REF_NAME}'"
+              exit 1
+            fi
+          else
+            echo "::error::unsupported trigger event '${EVENT_NAME}'"
             exit 1
           fi
-
-      - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
-        with:
-          ref: main
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Configure Git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-      - name: Create empty trigger commit
-        run: |
-          git commit --allow-empty -m "chore: trigger release and build pipeline"
-
-      - name: Push trigger commit
-        env:
-          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
-        run: |
-          write_auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$RELEASE_TOKEN" | base64 -w0)"
-          git -c http.https://github.com/.extraheader="$write_auth_header" push origin HEAD:main

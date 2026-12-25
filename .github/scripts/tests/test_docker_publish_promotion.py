@@ -29,6 +29,27 @@ SHA = "8360b2b7e4178fc6b538aab5b248ed3082c169d3"
 SHORT_SHA = SHA[:12]
 
 
+def crane_manifest_url(image, tag):
+    registry, repository = image.split("/", 1)
+    return f"https://{registry}/v2/{repository}/manifests/{tag}"
+
+
+def crane_absence_error(
+    image,
+    tag,
+    *,
+    head_status="404 Not Found",
+    get_error="MANIFEST_UNKNOWN: manifest unknown",
+):
+    url = crane_manifest_url(image, tag)
+    return (
+        "2026/12/25 01:39:01 HEAD request failed, falling back on GET: HEAD "
+        f"{url}: unexpected status code {head_status} "
+        "(HEAD responses have no body, use GET for details)\n"
+        f"Error: GET {url}: {get_error}\n"
+    )
+
+
 def runner_for(responses):
     def fake(cmd, **kwargs):
         key = tuple(cmd[1:])
@@ -48,12 +69,15 @@ def make_evidence_set(
     base_image=BASE_IMAGE,
     release=RELEASE,
     sha=SHA,
+    api_digest=API_DIGEST,
+    migrate_digest=MIGRATE_DIGEST,
+    converter_digest=CONVERTER_DIGEST,
 ):
     return {
-        "api": helper.BuildEvidence("api", f"{base_image}-api", API_DIGEST, release, sha),
-        "migrate": helper.BuildEvidence("migrate", f"{base_image}-migrate", MIGRATE_DIGEST, release, sha),
+        "api": helper.BuildEvidence("api", f"{base_image}-api", api_digest, release, sha),
+        "migrate": helper.BuildEvidence("migrate", f"{base_image}-migrate", migrate_digest, release, sha),
         "converter": helper.BuildEvidence(
-            "converter", f"{base_image}-converter", CONVERTER_DIGEST, release, sha
+            "converter", f"{base_image}-converter", converter_digest, release, sha
         ),
     }
 
@@ -73,7 +97,12 @@ class StatefulRegistryRunner:
                 return SimpleNamespace(returncode=0, stdout=ref.split("@", 1)[1] + "\n", stderr="")
             if ref in self.tags:
                 return SimpleNamespace(returncode=0, stdout=self.tags[ref] + "\n", stderr="")
-            return SimpleNamespace(returncode=1, stdout="", stderr="MANIFEST_UNKNOWN: manifest unknown")
+            image, tag = ref.rsplit(":", 1)
+            return SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr=crane_absence_error(image, tag),
+            )
         if subcommand == "tag":
             src_ref = cmd[2]
             new_tag = cmd[3]
@@ -145,6 +174,62 @@ class TestExistingTagDigest(unittest.TestCase):
         res = helper._existing_tag_digest(API_IMAGE, "1.2.3-a502bcdef123", fake)
         self.assertIsNone(res)
 
+    def test_canonical_head_get_absent_tag_with_status_numbers_in_url_returns_none(self):
+        for tag in (
+            "1.2.3_build.503",
+            "1.2.3_build.404",
+            "1.2.3_build.401",
+            "1.2.3_build.403",
+            "1.2.3_build.429",
+            "1.2.3_build.500",
+        ):
+            with self.subTest(tag=tag):
+                error = crane_absence_error(API_IMAGE, tag)
+                fake = runner_for({("digest", f"{API_IMAGE}:{tag}"): (1, error)})
+                self.assertIsNone(helper._existing_tag_digest(API_IMAGE, tag, fake))
+
+    def test_canonical_transport_failures_fail_closed_despite_url_tag_numbers(self):
+        tag = "1.2.3_build.404"
+        url = crane_manifest_url(API_IMAGE, tag)
+        cases = (
+            ("head-401", crane_absence_error(API_IMAGE, tag, head_status="401 Unauthorized")),
+            ("head-403", crane_absence_error(API_IMAGE, tag, head_status="403 Forbidden")),
+            ("head-429", crane_absence_error(API_IMAGE, tag, head_status="429 Too Many Requests")),
+            ("head-500", crane_absence_error(API_IMAGE, tag, head_status="500 Internal Server Error")),
+            ("head-502", crane_absence_error(API_IMAGE, tag, head_status="502 Bad Gateway")),
+            ("head-503", crane_absence_error(API_IMAGE, tag, head_status="503 Service Unavailable")),
+            ("get-unauthorized", crane_absence_error(API_IMAGE, tag, get_error="UNAUTHORIZED: authentication required")),
+            ("get-denied", crane_absence_error(API_IMAGE, tag, get_error="DENIED: requested access to the resource is denied")),
+            ("network-timeout", f"Error: Get \"{url}\": dial tcp 140.82.121.34:443: i/o timeout"),
+            ("network-reset", f"GET {url}: connection reset by peer"),
+        )
+        for name, error in cases:
+            with self.subTest(case=name):
+                fake = runner_for({("digest", f"{API_IMAGE}:{tag}"): (1, error)})
+                with self.assertRaises(helper.DockerPublishError) as ctx:
+                    helper._existing_tag_digest(API_IMAGE, tag, fake)
+                self.assertIn("registry or network error", str(ctx.exception))
+
+    def test_manifest_url_numbers_do_not_classify_unclassified_or_bodyless_errors(self):
+        tag = "1.2.3_build.404"
+        url = crane_manifest_url(API_IMAGE, tag)
+        cases = (
+            (
+                "unclassified",
+                f"Error: GET {url}: unexpected internal registry glitch",
+            ),
+            (
+                "bodyless-404",
+                crane_absence_error(API_IMAGE, tag, get_error="unexpected registry response"),
+            ),
+        )
+        for name, error in cases:
+            with self.subTest(case=name):
+                fake = runner_for({("digest", f"{API_IMAGE}:{tag}"): (1, error)})
+                with self.assertRaises(helper.DockerPublishError) as ctx:
+                    helper._existing_tag_digest(API_IMAGE, tag, fake)
+                self.assertIn("unclassified error", str(ctx.exception))
+
     def test_url_containing_404_and_connection_reset_is_failure(self):
         err = "GET https://ghcr.io/v2/repo/manifests/a404bcdef123: connection reset by peer"
         fake = runner_for({("digest", f"{API_IMAGE}:latest"): (1, err)})
@@ -215,6 +300,32 @@ class TestSetPromotion(unittest.TestCase):
             (MIGRATE_IMAGE, "1.2.3-a1b2c3d4e5f6"),
             (CONVERTER_IMAGE, "1.2.3"),
             (CONVERTER_IMAGE, "1.2.3-a1b2c3d4e5f6"),
+        ]
+        actual_tags = [(target.name, target.tag) for _, target in plan]
+        self.assertEqual(actual_tags, expected_tags)
+
+    def test_deterministic_promotion_order_stable_with_independent_aliases(self):
+        components = make_evidence_set()
+        plan = helper.plan_promotion(
+            components,
+            release_tag="v1.2.4",
+            channel="stable",
+            short_sha="a1b2c3d4e5f6",
+            alias_eligibility={"1.2": True, "1": True, "latest": False},
+        )
+        expected_tags = [
+            (API_IMAGE, "1.2.4"),
+            (API_IMAGE, "1.2.4-a1b2c3d4e5f6"),
+            (MIGRATE_IMAGE, "1.2.4"),
+            (MIGRATE_IMAGE, "1.2.4-a1b2c3d4e5f6"),
+            (CONVERTER_IMAGE, "1.2.4"),
+            (CONVERTER_IMAGE, "1.2.4-a1b2c3d4e5f6"),
+            (API_IMAGE, "1.2"),
+            (MIGRATE_IMAGE, "1.2"),
+            (CONVERTER_IMAGE, "1.2"),
+            (API_IMAGE, "1"),
+            (MIGRATE_IMAGE, "1"),
+            (CONVERTER_IMAGE, "1"),
         ]
         actual_tags = [(target.name, target.tag) for _, target in plan]
         self.assertEqual(actual_tags, expected_tags)
@@ -314,6 +425,54 @@ class TestSetPromotion(unittest.TestCase):
             self.assertIn(f"sha={SHA}\n", content)
             self.assertIn("promoted=", content)
 
+    def test_set_promotion_with_independent_aliases_promotes_complete_set(self):
+        components = make_evidence_set()
+        fake = StatefulRegistryRunner()
+        pushed = helper.promote_images(
+            components,
+            release_tag="v1.2.4",
+            channel="stable",
+            sha=SHA,
+            short_sha=SHORT_SHA,
+            alias_eligibility={"1.2": True, "1": True, "latest": False},
+            runner=fake,
+        )
+        self.assertEqual(len(pushed), 12)
+        self.assertFalse(any(ref.endswith(":latest") for ref in pushed))
+        tag_calls = [cmd for cmd in fake.calls if cmd[1] == "tag"]
+        self.assertEqual(len(tag_calls), 12)
+        for component_image in (API_IMAGE, MIGRATE_IMAGE, CONVERTER_IMAGE):
+            self.assertIn(f"{component_image}:1.2", pushed)
+            self.assertIn(f"{component_image}:1", pushed)
+            self.assertNotIn(f"{component_image}:latest", pushed)
+
+    def test_absent_build_metadata_tag_1_2_3_build_503_promotes_in_simulated_registry(self):
+        release = "v1.2.3+build.503"
+        components = make_evidence_set(release=release)
+        fake = StatefulRegistryRunner()
+        pushed = helper.promote_images(
+            components,
+            release_tag=release,
+            channel="stable",
+            sha=SHA,
+            short_sha=SHORT_SHA,
+            alias_eligible=False,
+            runner=fake,
+        )
+        self.assertEqual(len(pushed), 6)
+        images = (API_IMAGE, MIGRATE_IMAGE, CONVERTER_IMAGE)
+        digests = (API_DIGEST, MIGRATE_DIGEST, CONVERTER_DIGEST)
+        for image, digest in zip(images, digests):
+            self.assertEqual(fake.tags[f"{image}:1.2.3_build.503"], digest)
+            self.assertEqual(fake.tags[f"{image}:1.2.3_build.503__{SHORT_SHA}"], digest)
+            self.assertIn(f"{image}:1.2.3_build.503", pushed)
+        digest_calls = [
+            cmd
+            for cmd in fake.calls
+            if cmd[1] == "digest" and cmd[-1].endswith(":1.2.3_build.503")
+        ]
+        self.assertGreaterEqual(len(digest_calls), len(images))
+
     def test_idempotent_retry_all_exist(self):
         components = make_evidence_set()
         pin = f"1.2.3-{SHORT_SHA}"
@@ -337,6 +496,183 @@ class TestSetPromotion(unittest.TestCase):
         self.assertEqual(len(pushed), 6)
         tag_calls = [cmd for cmd in fake.calls if cmd[1] == "tag"]
         self.assertEqual(len(tag_calls), 0)
+
+    def test_metadata_version_and_pin_promotion_orders_do_not_collide(self):
+        short_a = "a1b2c3d4e5f6"
+        sha_a = short_a + "1" * 28
+        short_b = "b2c3d4e5f6a1"
+        sha_b = short_b + "2" * 28
+        release_a = "v1.2.3+build"
+        release_b = f"v1.2.3+build-{short_a}"
+        digests_a = (
+            "sha256:" + "a1" * 32,
+            "sha256:" + "a2" * 32,
+            "sha256:" + "a3" * 32,
+        )
+        digests_b = (
+            "sha256:" + "b1" * 32,
+            "sha256:" + "b2" * 32,
+            "sha256:" + "b3" * 32,
+        )
+        promotions = (
+            (
+                release_a,
+                sha_a,
+                make_evidence_set(
+                    release=release_a,
+                    sha=sha_a,
+                    api_digest=digests_a[0],
+                    migrate_digest=digests_a[1],
+                    converter_digest=digests_a[2],
+                ),
+                "1.2.3_build",
+                f"1.2.3_build__{short_a}",
+                digests_a,
+            ),
+            (
+                release_b,
+                sha_b,
+                make_evidence_set(
+                    release=release_b,
+                    sha=sha_b,
+                    api_digest=digests_b[0],
+                    migrate_digest=digests_b[1],
+                    converter_digest=digests_b[2],
+                ),
+                f"1.2.3_build-{short_a}",
+                f"1.2.3_build-{short_a}__{short_b}",
+                digests_b,
+            ),
+        )
+        images = (API_IMAGE, MIGRATE_IMAGE, CONVERTER_IMAGE)
+        for order in ((0, 1), (1, 0)):
+            with self.subTest(order=order):
+                fake = StatefulRegistryRunner()
+                for index in order:
+                    release, sha, components, version_tag, pin_tag, digests = promotions[index]
+                    pushed = helper.promote_images(
+                        components,
+                        release_tag=release,
+                        channel="stable",
+                        sha=sha,
+                        short_sha=sha[:12],
+                        alias_eligible=False,
+                        runner=fake,
+                    )
+                    self.assertEqual(len(pushed), 6)
+                    for image, digest in zip(images, digests):
+                        self.assertEqual(fake.tags[f"{image}:{version_tag}"], digest)
+                        self.assertEqual(fake.tags[f"{image}:{pin_tag}"], digest)
+                for _, _, _, version_tag, pin_tag, digests in promotions:
+                    for image, digest in zip(images, digests):
+                        self.assertEqual(fake.tags[f"{image}:{version_tag}"], digest)
+                        self.assertEqual(fake.tags[f"{image}:{pin_tag}"], digest)
+                tag_calls = [cmd for cmd in fake.calls if cmd[1] == "tag"]
+                self.assertEqual(len(tag_calls), 12)
+
+    def test_metadata_promotion_preserves_existing_no_metadata_pins(self):
+        short_sha = "a1b2c3d4e5f6"
+        sha = short_sha + "1" * 28
+        release = "v1.2.3+build"
+        components = make_evidence_set(release=release, sha=sha)
+        images = (API_IMAGE, MIGRATE_IMAGE, CONVERTER_IMAGE)
+        digests = (API_DIGEST, MIGRATE_DIGEST, CONVERTER_DIGEST)
+        existing_pins = {
+            f"{image}:1.2.3-{short_sha}": OTHER_DIGEST for image in images
+        }
+        fake = StatefulRegistryRunner(initial_tags=existing_pins)
+        pushed = helper.promote_images(
+            components,
+            release_tag=release,
+            channel="stable",
+            sha=sha,
+            short_sha=short_sha,
+            alias_eligible=False,
+            runner=fake,
+        )
+        self.assertEqual(len(pushed), 6)
+        for image, digest in zip(images, digests):
+            self.assertEqual(fake.tags[f"{image}:1.2.3-{short_sha}"], OTHER_DIGEST)
+            self.assertEqual(fake.tags[f"{image}:1.2.3_build"], digest)
+            self.assertEqual(
+                fake.tags[f"{image}:1.2.3_build__{short_sha}"],
+                digest,
+            )
+
+    def test_no_metadata_existing_pin_collision_causes_zero_mutations(self):
+        components = make_evidence_set()
+        pin = f"1.2.3-{SHORT_SHA}"
+        images = (API_IMAGE, MIGRATE_IMAGE, CONVERTER_IMAGE)
+        initial = {f"{image}:{pin}": OTHER_DIGEST for image in images}
+        fake = StatefulRegistryRunner(initial_tags=initial)
+        with self.assertRaises(helper.DockerPublishError) as ctx:
+            helper.promote_images(
+                components,
+                release_tag=RELEASE,
+                channel="stable",
+                sha=SHA,
+                short_sha=SHORT_SHA,
+                alias_eligible=False,
+                runner=fake,
+            )
+        self.assertIn("already exists", str(ctx.exception))
+        for image in images:
+            self.assertEqual(fake.tags[f"{image}:{pin}"], OTHER_DIGEST)
+        self.assertEqual([cmd for cmd in fake.calls if cmd[1] == "tag"], [])
+
+    def test_metadata_existing_pin_collision_causes_zero_mutations(self):
+        short_sha = "a1b2c3d4e5f6"
+        sha = short_sha + "1" * 28
+        release = "v1.2.3+build"
+        components = make_evidence_set(release=release, sha=sha)
+        pin = f"1.2.3_build__{short_sha}"
+        images = (API_IMAGE, MIGRATE_IMAGE, CONVERTER_IMAGE)
+        initial = {f"{image}:{pin}": OTHER_DIGEST for image in images}
+        fake = StatefulRegistryRunner(initial_tags=initial)
+        with self.assertRaises(helper.DockerPublishError) as ctx:
+            helper.promote_images(
+                components,
+                release_tag=release,
+                channel="stable",
+                sha=sha,
+                short_sha=short_sha,
+                alias_eligible=False,
+                runner=fake,
+            )
+        self.assertIn("already exists", str(ctx.exception))
+        for image in images:
+            self.assertEqual(fake.tags[f"{image}:{pin}"], OTHER_DIGEST)
+        self.assertEqual([cmd for cmd in fake.calls if cmd[1] == "tag"], [])
+
+    def test_old_metadata_pin_shape_is_mutable_version_tag(self):
+        short_a = "a1b2c3d4e5f6"
+        short_b = "b2c3d4e5f6a1"
+        sha_b = short_b + "2" * 28
+        release = f"v1.2.3+build-{short_a}"
+        components = make_evidence_set(release=release, sha=sha_b)
+        old_shape = f"1.2.3_build-{short_a}"
+        self.assertFalse(helper._is_immutable_pin(old_shape))
+        images = (API_IMAGE, MIGRATE_IMAGE, CONVERTER_IMAGE)
+        digests = (API_DIGEST, MIGRATE_DIGEST, CONVERTER_DIGEST)
+        fake = StatefulRegistryRunner(
+            initial_tags={f"{image}:{old_shape}": OTHER_DIGEST for image in images}
+        )
+        pushed = helper.promote_images(
+            components,
+            release_tag=release,
+            channel="stable",
+            sha=sha_b,
+            short_sha=short_b,
+            alias_eligible=False,
+            runner=fake,
+        )
+        self.assertEqual(len(pushed), 6)
+        for image, digest in zip(images, digests):
+            self.assertEqual(fake.tags[f"{image}:{old_shape}"], digest)
+            self.assertEqual(
+                fake.tags[f"{image}:{old_shape}__{short_b}"],
+                digest,
+            )
 
     def test_partial_promotion_error_visibility(self):
         components = make_evidence_set()
@@ -463,6 +799,47 @@ class TestCli(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("error:", err.getvalue())
 
+    def test_promote_command_independent_alias_flags(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api_file = os.path.join(tmp, "api.json")
+            mig_file = os.path.join(tmp, "mig.json")
+            conv_file = os.path.join(tmp, "conv.json")
+            helper.write_evidence(
+                component="api", image=API_IMAGE, digest=API_DIGEST,
+                release="v1.2.4", sha=SHA, output_path=api_file,
+            )
+            helper.write_evidence(
+                component="migrate", image=MIGRATE_IMAGE, digest=MIGRATE_DIGEST,
+                release="v1.2.4", sha=SHA, output_path=mig_file,
+            )
+            helper.write_evidence(
+                component="converter", image=CONVERTER_IMAGE, digest=CONVERTER_DIGEST,
+                release="v1.2.4", sha=SHA, output_path=conv_file,
+            )
+            with mock.patch.object(helper, "promote_images", return_value=[]) as promote:
+                status = helper.main(
+                    [
+                        "promote",
+                        "--evidence", api_file, mig_file, conv_file,
+                        "--expected-image-base", BASE_IMAGE,
+                        "--release-tag", "v1.2.4",
+                        "--channel", "stable",
+                        "--sha", SHA,
+                        "--short-sha", SHORT_SHA,
+                        "--no-alias-eligible",
+                        "--alias-minor-eligible",
+                        "--alias-major-eligible",
+                        "--no-alias-latest-eligible",
+                    ]
+                )
+            self.assertEqual(status, 0)
+            self.assertEqual(
+                promote.call_args.kwargs["alias_eligibility"],
+                {"1.2": True, "1": True, "latest": False},
+            )
+
     def test_promote_command_success(self):
         from unittest import mock
 
@@ -550,11 +927,25 @@ class TestCli(unittest.TestCase):
                     "--evidence", "a.json", "b.json",
                     "--expected-image-base", BASE_IMAGE,
                     "--release-tag", RELEASE,
-                    "--channel", "beta",
+                    "--channel", "rc",
                     "--sha", SHA,
                     "--short-sha", SHORT_SHA,
                 ]
             )
+
+    def test_promotion_plan_accepts_beta_channel(self):
+        components = make_evidence_set()
+        plan = helper.plan_promotion(
+            components,
+            release_tag="v1.2.3-beta.2",
+            channel="beta",
+            short_sha=SHORT_SHA,
+            alias_eligible=True,
+        )
+        tags = [(target.name, target.tag) for _, target in plan]
+        self.assertEqual(tags[0], (API_IMAGE, "1.2.3-beta.2"))
+        self.assertEqual(tags[1], (API_IMAGE, f"1.2.3-beta.2-{SHORT_SHA}"))
+        self.assertEqual(tags[-3:], [(API_IMAGE, "beta"), (MIGRATE_IMAGE, "beta"), (CONVERTER_IMAGE, "beta")])
 
 
 if __name__ == "__main__":

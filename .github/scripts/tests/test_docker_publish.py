@@ -245,13 +245,36 @@ class TestValidateCoordinates(unittest.TestCase):
             release_tag="v1.2.3-alpha.1", channel="alpha", sha=SHA, short_sha=SHORT_SHA
         )
 
-    def test_rejects_beta_channel(self):
-        with self.assertRaises(helper.DockerPublishError):
-            helper.validate_coordinates(release_tag="v1.2.3-beta.1", channel="beta", sha=SHA, short_sha=SHORT_SHA)
+    def test_accepts_canonical_prerelease_channels(self):
+        for channel in ("alpha", "beta", "dev"):
+            with self.subTest(channel=channel):
+                helper.validate_coordinates(
+                    release_tag=f"v1.2.3-{channel}.1",
+                    channel=channel,
+                    sha=SHA,
+                    short_sha=SHORT_SHA,
+                )
 
-    def test_rejects_beta_tag(self):
+    def test_accepts_stable_full_semver_with_build_metadata(self):
+        helper.validate_coordinates(
+            release_tag="v1.2.3+build.5", channel="stable", sha=SHA, short_sha=SHORT_SHA
+        )
+        helper.validate_coordinates(
+            release_tag="v1.2.3-alpha.1+build.5",
+            channel="alpha",
+            sha=SHA,
+            short_sha=SHORT_SHA,
+        )
+
+    def test_rejects_unknown_channel(self):
+        with self.assertRaises(helper.DockerPublishError):
+            helper.validate_coordinates(release_tag="v1.2.3", channel="rc", sha=SHA, short_sha=SHORT_SHA)
+
+    def test_rejects_mismatched_prerelease_tag(self):
         with self.assertRaises(helper.DockerPublishError):
             helper.validate_coordinates(release_tag="v1.2.3-beta.1", channel="alpha", sha=SHA, short_sha=SHORT_SHA)
+        with self.assertRaises(helper.DockerPublishError):
+            helper.validate_coordinates(release_tag="v1.2.3-dev.1", channel="beta", sha=SHA, short_sha=SHORT_SHA)
 
     def test_rejects_mismatched_channel(self):
         with self.assertRaises(helper.DockerPublishError):
@@ -285,6 +308,97 @@ class TestPromotionTags(unittest.TestCase):
         )
         self.assertEqual([t.tag for t in tags], ["1.2.3", "1.2.3-a1b2c3d4e5f6"])
 
+    def test_stable_aliases_are_independent(self):
+        tags = helper.promotion_tags(
+            image=API_IMAGE,
+            release_tag="v1.2.4",
+            channel="stable",
+            short_sha="a1b2c3d4e5f6",
+            alias_eligibility={"1.2": True, "1": True, "latest": False},
+        )
+        self.assertEqual(
+            [t.tag for t in tags],
+            ["1.2.4", "1.2.4-a1b2c3d4e5f6", "1.2", "1"],
+        )
+        tags = helper.promotion_tags(
+            image=API_IMAGE,
+            release_tag="v1.2.4",
+            channel="stable",
+            short_sha="a1b2c3d4e5f6",
+            alias_eligibility={"minor": False, "major": True, "latest": False},
+        )
+        self.assertEqual(
+            [t.tag for t in tags],
+            ["1.2.4", "1.2.4-a1b2c3d4e5f6", "1"],
+        )
+        tags = helper.promotion_tags(
+            image=API_IMAGE,
+            release_tag="v1.2.4",
+            channel="stable",
+            short_sha="a1b2c3d4e5f6",
+            alias_eligibility={"1.2": False, "1": False, "latest": True},
+        )
+        self.assertEqual(
+            [t.tag for t in tags],
+            ["1.2.4", "1.2.4-a1b2c3d4e5f6", "latest"],
+        )
+        with self.assertRaises(helper.DockerPublishError):
+            helper.promotion_tags(
+                image=API_IMAGE,
+                release_tag="v1.2.4",
+                channel="stable",
+                short_sha="a1b2c3d4e5f6",
+                alias_eligibility={"1.2": True, "1": True, "beta": True},
+            )
+        with self.assertRaises(helper.DockerPublishError):
+            helper.promotion_tags(
+                image=API_IMAGE,
+                release_tag="v1.2.4",
+                channel="stable",
+                short_sha="a1b2c3d4e5f6",
+                alias_eligibility={"1.2": True, "minor": False},
+            )
+        with self.assertRaises(helper.DockerPublishError):
+            helper.promotion_tags(
+                image=API_IMAGE,
+                release_tag="v1.2.4",
+                channel="stable",
+                short_sha="a1b2c3d4e5f6",
+                alias_eligibility={"latest": "false"},
+            )
+
+    def test_prerelease_channel_alias_mapping_only_covers_channel(self):
+        tags = helper.promotion_tags(
+            image=API_IMAGE,
+            release_tag="v1.2.4-alpha.1",
+            channel="alpha",
+            short_sha="a1b2c3d4e5f6",
+            alias_eligibility={"alpha": True},
+        )
+        self.assertEqual(
+            [t.tag for t in tags],
+            ["1.2.4-alpha.1", "1.2.4-alpha.1-a1b2c3d4e5f6", "alpha"],
+        )
+        tags = helper.promotion_tags(
+            image=API_IMAGE,
+            release_tag="v1.2.4-alpha.1",
+            channel="alpha",
+            short_sha="a1b2c3d4e5f6",
+            alias_eligibility={"alpha": False},
+        )
+        self.assertEqual(
+            [t.tag for t in tags],
+            ["1.2.4-alpha.1", "1.2.4-alpha.1-a1b2c3d4e5f6"],
+        )
+        with self.assertRaises(helper.DockerPublishError):
+            helper.promotion_tags(
+                image=API_IMAGE,
+                release_tag="v1.2.4-alpha.1",
+                channel="alpha",
+                short_sha="a1b2c3d4e5f6",
+                alias_eligibility={"alpha": True, "latest": True},
+            )
+
     def test_alpha_channel(self):
         tags = helper.promotion_tags(
             image=API_IMAGE,
@@ -304,6 +418,104 @@ class TestPromotionTags(unittest.TestCase):
             alias_eligible=False,
         )
         self.assertEqual([t.tag for t in tags], ["2.0.0-alpha.1", "2.0.0-alpha.1-a1b2c3d4e5f6"])
+
+    def test_beta_and_dev_channel_aliases(self):
+        for channel in ("beta", "dev"):
+            with self.subTest(channel=channel):
+                tags = helper.promotion_tags(
+                    image=API_IMAGE,
+                    release_tag=f"v2.0.0-{channel}.1",
+                    channel=channel,
+                    short_sha="a1b2c3d4e5f6",
+                    alias_eligible=True,
+                )
+                self.assertEqual(
+                    [t.tag for t in tags],
+                    [f"2.0.0-{channel}.1", f"2.0.0-{channel}.1-a1b2c3d4e5f6", channel],
+                )
+
+    def test_build_metadata_uses_reversible_docker_tag_translation(self):
+        tags = helper.promotion_tags(
+            image=API_IMAGE,
+            release_tag="v1.2.3-alpha.1+build.5",
+            channel="alpha",
+            short_sha="a1b2c3d4e5f6",
+            alias_eligible=True,
+        )
+        self.assertEqual(
+            [t.tag for t in tags],
+            [
+                "1.2.3-alpha.1_build.5",
+                "1.2.3-alpha.1_build.5__a1b2c3d4e5f6",
+                "alpha",
+            ],
+        )
+
+    def test_resolve_release_preserves_raw_metadata_version(self):
+        outputs = helper.resolve_release_tag(
+            "v1.2.3+build-a1b2c3d4e5f6",
+            "digitalygo/fake-filesystem-for-agents",
+        )
+        self.assertEqual(outputs["version"], "1.2.3+build-a1b2c3d4e5f6")
+        self.assertEqual(outputs["tag"], "v1.2.3+build-a1b2c3d4e5f6")
+        self.assertEqual(
+            outputs["docker_version_tag"],
+            "1.2.3_build-a1b2c3d4e5f6",
+        )
+
+    def test_metadata_version_and_pin_tags_do_not_collide(self):
+        version_tags = helper.promotion_tags(
+            image=API_IMAGE,
+            release_tag="v1.2.3+build-a1b2c3d4e5f6",
+            channel="stable",
+            short_sha="b2c3d4e5f6a1",
+            alias_eligible=False,
+        )
+        pin_tags = helper.promotion_tags(
+            image=API_IMAGE,
+            release_tag="v1.2.3+build",
+            channel="stable",
+            short_sha="a1b2c3d4e5f6",
+            alias_eligible=False,
+        )
+        self.assertEqual(
+            [t.tag for t in version_tags],
+            [
+                "1.2.3_build-a1b2c3d4e5f6",
+                "1.2.3_build-a1b2c3d4e5f6__b2c3d4e5f6a1",
+            ],
+        )
+        self.assertEqual(
+            [t.tag for t in pin_tags],
+            ["1.2.3_build", "1.2.3_build__a1b2c3d4e5f6"],
+        )
+        self.assertNotEqual(version_tags[0].tag, pin_tags[1].tag)
+
+    def test_docker_tag_length_guard_rejects_overlong_tag(self):
+        with self.assertRaises(helper.DockerPublishError):
+            helper.promotion_tags(
+                image=API_IMAGE,
+                release_tag="v1.2.3+" + "a" * 124,
+                channel="stable",
+                short_sha="a1b2c3d4e5f6",
+                alias_eligible=False,
+            )
+        boundary = helper.promotion_tags(
+            image=API_IMAGE,
+            release_tag="v1.2.3+" + "a" * 108,
+            channel="stable",
+            short_sha="a1b2c3d4e5f6",
+            alias_eligible=False,
+        )
+        self.assertEqual(len(boundary[1].tag), 128)
+        with self.assertRaises(helper.DockerPublishError):
+            helper.promotion_tags(
+                image=API_IMAGE,
+                release_tag="v1.2.3+" + "a" * 109,
+                channel="stable",
+                short_sha="a1b2c3d4e5f6",
+                alias_eligible=False,
+            )
 
     def test_channel_release_agreement(self):
         cases = [
@@ -374,7 +586,12 @@ class TestSingleTagPromotion(unittest.TestCase):
 
     def test_rejects_pin_overwrite(self):
         check = helper.parse_digest(API_DIGEST, API_IMAGE)
-        for pin in ("1.2.3-a1b2c3d4e5f6", "1.0.0-alpha.1-a1b2c3d4e5f6"):
+        for pin in (
+            "1.2.3-a1b2c3d4e5f6",
+            "1.0.0-alpha.1-a1b2c3d4e5f6",
+            "1.2.3_build__a1b2c3d4e5f6",
+            "1.0.0-alpha.1_build.5__a1b2c3d4e5f6",
+        ):
             with self.subTest(pin=pin):
                 target = helper.PromotionTarget(API_IMAGE, pin)
                 fake = StatefulRegistryRunner(initial_tags={f"{API_IMAGE}:{pin}": OTHER_DIGEST})
@@ -382,17 +599,41 @@ class TestSingleTagPromotion(unittest.TestCase):
                     helper.promote_tag(check, target, runner=fake)
 
     def test_immutable_pin_classification(self):
-        pins = ("1.2.3-a1b2c3d4e5f6", "1.0.0-alpha.1-a1b2c3d4e5f6", "2.0.0-alpha.10-abcdef012345")
+        pins = (
+            "1.2.3-a1b2c3d4e5f6",
+            "1.0.0-alpha.1-a1b2c3d4e5f6",
+            "2.0.0-alpha.10-abcdef012345",
+            "1.2.3_build__a1b2c3d4e5f6",
+            "1.0.0-alpha.1_build.5__a1b2c3d4e5f6",
+        )
         for pin in pins:
             with self.subTest(pin=pin):
                 self.assertTrue(helper._is_immutable_pin(pin))
-        mutable = ("1.2.3", "1.0.0-alpha.1", "1.2", "1", "latest", "alpha", "1.2.3-a1b2c3d4e5f", "")
+        mutable = (
+            "1.2.3",
+            "1.0.0-alpha.1",
+            "1.2",
+            "1",
+            "latest",
+            "alpha",
+            "1.2.3-a1b2c3d4e5f",
+            "1.2.3_build.5",
+            "1.2.3_build.5-a1b2c3d4e5f6",
+            "1.2.3_build-a1b2c3d4e5f6",
+            "1.2.3__a1b2c3d4e5f6",
+            "1.2.3_build__A1B2C3D4E5F6",
+            "1.2.3_" + "a" * 109 + "__a1b2c3d4e5f6",
+            "",
+        )
         for tag in mutable:
             with self.subTest(tag=tag):
                 self.assertFalse(helper._is_immutable_pin(tag))
 
-    def test_beta_pin_is_not_immutable(self):
-        self.assertFalse(helper._is_immutable_pin("1.2.3-beta.1-a1b2c3d4e5f6"))
+    def test_beta_and_dev_pins_are_immutable(self):
+        self.assertTrue(helper._is_immutable_pin("1.2.3-beta.1-a1b2c3d4e5f6"))
+        self.assertTrue(helper._is_immutable_pin("1.2.3-dev.1-a1b2c3d4e5f6"))
+        self.assertTrue(helper._is_immutable_pin("1.2.3_build.5__a1b2c3d4e5f6"))
+        self.assertFalse(helper._is_immutable_pin("1.2.3_build.5-a1b2c3d4e5f6"))
 
     def test_moves_alpha_version_tag(self):
         check = helper.parse_digest(API_DIGEST, API_IMAGE)
@@ -445,10 +686,12 @@ class TestSingleTagPromotion(unittest.TestCase):
 
     def test_rejects_bad_tag_names(self):
         check = helper.parse_digest(API_DIGEST, API_IMAGE)
-        for bad in ("bad/tag", "bad tag", ""):
+        for bad in ("bad/tag", "bad tag", "", "-bad", ".bad", "a" * 129):
             with self.subTest(bad=bad):
+                fake = runner_for({})
                 with self.assertRaises(helper.DockerPublishError):
-                    helper.promote_tag(check, helper.PromotionTarget(API_IMAGE, bad), runner=runner_for({}))
+                    helper.promote_tag(check, helper.PromotionTarget(API_IMAGE, bad), runner=fake)
+                self.assertEqual(fake.calls, [])
 
 
 class TestEvidenceHandling(unittest.TestCase):
@@ -515,7 +758,7 @@ class TestEvidenceHandling(unittest.TestCase):
                     component="api",
                     image=API_IMAGE,
                     digest=API_DIGEST,
-                    release="v1.2.3-beta.1",
+                    release="v1.2.3-rc.1",
                     sha=SHA,
                     output_path=path,
                 )

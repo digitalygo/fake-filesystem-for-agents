@@ -1,7 +1,8 @@
-"""Adjudication and vulnerability correction tests for candidate B.
+"""Adjudication and vulnerability correction tests for the Docker publish slice.
 
 Covers exact known action pins with version comments, setup naming,
-ALLOWED_CHANNELS helper, pycache hygiene, toolchain parity, and x/text floor.
+canonical ALLOWED_CHANNELS helper, pycache hygiene, toolchain parity, and
+x/text floor.
 """
 import importlib.util
 import re
@@ -10,7 +11,7 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "docker-publish.yml"
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "docker-publish-privileged.yml"
 CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 DOCKERFILE_PATH = REPO_ROOT / "Dockerfile"
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
@@ -18,6 +19,7 @@ GOMOD_PATH = REPO_ROOT / "go.mod"
 GOSUM_PATH = REPO_ROOT / "go.sum"
 GITIGNORE_PATH = REPO_ROOT / ".gitignore"
 HELPER_PATH = REPO_ROOT / ".github" / "scripts" / "docker-publish.py"
+VERSION_HELPER_PATH = REPO_ROOT / ".github" / "scripts" / "docker_publish_version.py"
 COVERAGE_RUN_PATH = REPO_ROOT / "scripts" / "coverage" / "run.sh"
 FEATURE_RUN_PATH = REPO_ROOT / "tests" / "feature" / "run.sh"
 
@@ -32,10 +34,7 @@ EXPECTED_TOOLCHAIN = "golang:1.26.10-alpine3.24@sha256:9ce231b28998b32e116927c61
 EXPECTED_PINS = {
     "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1": "v7.0.1",
     "docker/login-action@dbcb813823bdd20940b903addbd779551569679f": "v4",
-    "docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e": "v4",
-    "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e": "v7.0.0",
     "docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a": "v7.3.0",
-    "aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1": "v0.35.0",
     "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a": "v7.0.1",
     "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c": "v8.0.1",
 }
@@ -69,52 +68,79 @@ class TestExactActionPins(unittest.TestCase):
             if re.search(r"uses:\s*[^\s@]+@[0-9a-f]{40}", line):
                 self.assertRegex(line, r"@[0-9a-f]{40}\s+#\s*v")
 
+    def test_unverified_runtime_setup_actions_are_replaced_by_checksum_provisioning(self):
+        self.assertNotIn("actions/setup-python@", self.text)
+        self.assertNotIn("docker/setup-buildx-action@", self.text)
+        self.assertIn("uses: ./.trusted-automation/.github/actions/setup-python", self.text)
+        for fragment in (
+            "BUILDX_VERSION: v0.39.1",
+            "BUILDX_ASSET_NAME: buildx-v0.39.1.linux-amd64",
+            "BUILDX_LINUX_AMD64_SHA256: 903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4",
+            "docker_config=\"${scratch}/config\"",
+            "Create pinned Docker Buildx builder",
+        ):
+            self.assertIn(fragment, self.text)
+
 
 class TestSetupNaming(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.text = WORKFLOW_PATH.read_text(encoding="utf-8")
 
-    def test_setup_go_steps_named_set_up_go(self):
-        setup_blocks = re.findall(r"- name:\s*(.+)\n\s*uses:\s*actions/setup-go@", self.text)
-        self.assertEqual(len(setup_blocks), 2)
-        for name in setup_blocks:
-            self.assertEqual(name.strip(), "Set up Go")
+    def test_no_unused_setup_go_action_remains(self):
+        self.assertNotIn("actions/setup-go@", self.text)
+        self.assertNotIn("GOTOOLCHAIN", self.text)
 
     def test_install_steps_named_install_crane(self):
         self.assertNotIn("Install crane binary", self.text)
         install_names = re.findall(r"- name:\s*Install crane\s*\n", self.text)
         self.assertEqual(len(install_names), 2)
 
-    def test_no_duplicate_crane_setup_naming(self):
-        # Setup-go steps must not reuse the install step name.
-        for match in re.finditer(r"- name:\s*(.+)\n\s*uses:\s*actions/setup-go@", self.text):
-            self.assertNotEqual(match.group(1).strip(), "Install crane")
-        # Within each job the two crane-related steps are distinct.
-        self.assertIn("- name: Set up Go", self.text)
-        self.assertIn("- name: Install crane", self.text)
+    def test_crane_install_and_verification_steps_are_distinct_in_each_job(self):
+        install_names = re.findall(r"- name:\s*Install crane\s*\n", self.text)
+        verify_names = re.findall(
+            r"- name:\s*Verify selected crane executable\s*\n", self.text
+        )
+        self.assertEqual(len(install_names), 2)
+        self.assertEqual(len(verify_names), 2)
 
 
 class TestAllowedChannels(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.source = HELPER_PATH.read_text(encoding="utf-8")
+        cls.version_source = VERSION_HELPER_PATH.read_text(encoding="utf-8")
 
     def test_helper_defines_allowed_channels(self):
         self.assertTrue(hasattr(helper, "ALLOWED_CHANNELS"))
-        self.assertEqual(helper.ALLOWED_CHANNELS, ("stable", "alpha"))
+        self.assertEqual(helper.ALLOWED_CHANNELS, ("stable", "alpha", "beta", "dev"))
 
     def test_single_definition_no_duplicate_literals(self):
-        occurrences = re.findall(r'\(\s*["\']stable["\']\s*,\s*["\']alpha["\']\s*\)', self.source)
+        occurrences = re.findall(
+            r'\(\s*["\']stable["\']\s*,\s*["\']alpha["\']\s*,\s*["\']beta["\']\s*,\s*["\']dev["\']\s*\)',
+            self.source + "\n" + self.version_source,
+        )
         self.assertEqual(len(occurrences), 1, f"expected one ALLOWED_CHANNELS literal, got {occurrences}")
         self.assertIn("channel not in ALLOWED_CHANNELS", self.source)
         self.assertIn("choices=list(ALLOWED_CHANNELS)", self.source)
 
     def test_channel_validation_uses_helper(self):
+        helper.validate_coordinates(
+            release_tag="v1.2.3-beta.1",
+            channel="beta",
+            sha="0" * 40,
+            short_sha="0" * 12,
+        )
+        helper.validate_coordinates(
+            release_tag="v1.2.3-dev.1",
+            channel="dev",
+            sha="0" * 40,
+            short_sha="0" * 12,
+        )
         with self.assertRaises(helper.DockerPublishError):
             helper.validate_coordinates(
                 release_tag="v1.2.3",
-                channel="beta",
+                channel="rc",
                 sha="0" * 40,
                 short_sha="0" * 12,
             )
@@ -122,13 +148,13 @@ class TestAllowedChannels(unittest.TestCase):
             helper.promotion_tags(
                 image="ghcr.io/example/repo-api",
                 release_tag="v1.2.3",
-                channel="beta",
+                channel="rc",
                 short_sha="0" * 12,
                 alias_eligible=False,
             )
 
     def test_canonical_release_tag_errors_unified(self):
-        bad_tags = ["bad", "v1.2", "v01.2.3", "v1.2.3-beta.1"]
+        bad_tags = ["bad", "v1.2", "v01.2.3", "v1.2.3-rc.1", "1.2.3"]
         for bad in bad_tags:
             with self.subTest(bad=bad):
                 try:
@@ -150,6 +176,7 @@ class TestAllowedChannels(unittest.TestCase):
                 except helper.DockerPublishError as exc:
                     self.assertIn("is not a canonical release tag", str(exc))
         self.assertIn("vX.Y.Z", helper._canonical_release_tag_error("bad"))
+        self.assertIn("is not a canonical release tag", helper._canonical_release_tag_error("bad"))
 
 
 class TestPycacheHygiene(unittest.TestCase):

@@ -1,0 +1,38 @@
+name: Setup checksum-verified Python 3.13.12
+description: Provisions the official checksum-pinned Python 3.13.12 archive in job-scoped user space.
+inputs:
+  toolcache-root:
+    description: Job-scoped absolute directory under RUNNER_TEMP for the provisioned runtime.
+    required: true
+  python-version:
+    description: Exact Python version to provision.
+    required: true
+  architecture:
+    description: Exact target architecture.
+    required: true
+  check-latest:
+    description: Must be false to forbid moving version resolution.
+    required: true
+  update-environment:
+    description: Must be true to activate the provisioned runtime for this job.
+    required: true
+outputs:
+  python-path:
+    description: Absolute path to the checksum-verified Python interpreter.
+    value: ${{ steps.install.outputs.python-path }}
+  python-version:
+    description: Exact provisioned Python version.
+    value: ${{ steps.install.outputs.python-version }}
+runs:
+  using: composite
+  steps:
+    - name: Provision checksum-verified Python 3.13.12
+      id: install
+      shell: bash
+      env:
+        AGENT_TOOLSDIRECTORY: ${{ inputs.toolcache-root }}
+        PYTHON_SETUP_VERSION: ${{ inputs.python-version }}
+        PYTHON_SETUP_ARCHITECTURE: ${{ inputs.architecture }}
+        PYTHON_SETUP_CHECK_LATEST: ${{ inputs.check-latest }}
+        PYTHON_SETUP_UPDATE_ENVIRONMENT: ${{ inputs.update-environment }}
+      run: bash "$GITHUB_ACTION_PATH/setup-python.sh"

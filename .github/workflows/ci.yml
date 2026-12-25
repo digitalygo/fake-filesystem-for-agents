@@ -2,9 +2,9 @@ name: ci
 
 on:
   push:
-    branches: [main, alpha]
+    branches: [dev, alpha, beta, main]
   pull_request:
-    branches: [main, alpha]
+    branches: [dev, alpha, beta, main]
 
 permissions:
   contents: read
@@ -15,24 +15,114 @@ concurrency:
 
 jobs:
   ci:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONNOUSERSITE: '1'
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - name: Preflight hosted runner and Docker Compose prerequisites
+        id: preflight
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
+          EVENT_NAME: ${{ github.event_name }}
+          FAMILY: ${{ runner.environment }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          [[ "${REPOSITORY}" == "digitalygo/fake-filesystem-for-agents" ]] || { echo '::error::CI requires canonical repository digitalygo/fake-filesystem-for-agents'; exit 1; }
+          [[ "${REPOSITORY_ID}" == "1274268511" ]] || { echo '::error::CI requires the canonical repository id'; exit 1; }
+          [[ "${VISIBILITY}/${REPOSITORY_PRIVATE}" == "public/false" ]] || { echo '::error::CI requires the public repository'; exit 1; }
+          [[ "${EVENT_NAME}" == "push" || "${EVENT_NAME}" == "pull_request" ]] || { echo '::error::CI supports only push and pull_request events'; exit 1; }
+          [[ "${FAMILY}" == "github-hosted" ]] || { echo '::error::CI requires compatible GitHub-hosted runners'; exit 1; }
+          [[ "${RUNNER_OS}" == "Linux" && "${RUNNER_ARCH}" == "X64" && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]] || { echo '::error::CI requires a Linux X64 runner'; exit 1; }
+          [[ "${EUID}" -ne 0 ]] || { echo '::error::CI requires a non-root runner user'; exit 1; }
+          for tool in awk bash chmod curl cut date docker find git grep id ln make mkdir mktemp mv readlink rm sed sha256sum sort tar uname wc; do
+            command -v "${tool}" >/dev/null 2>&1 || { echo "::error::CI missing host prerequisite: ${tool}"; exit 1; }
+          done
+          [[ -s /etc/ssl/certs/ca-certificates.crt ]] || { echo '::error::CI requires trusted system TLS certificates'; exit 1; }
+          docker --version
+          docker compose version
+          docker info >/dev/null
+
+      - name: Check out exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prepare Python 3.13.12 in job-scoped tool cache
+        id: setup-python
+        uses: ./.github/actions/setup-python
+        env:
+          AGENT_TOOLSDIRECTORY: ${{ runner.temp }}/ci-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+        with:
+          toolcache-root: ${{ runner.temp }}/ci-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+          python-version: '3.13.12'
+          architecture: x64
+          check-latest: false
+          update-environment: 'true'
+
+      - name: Verify Python 3.13.12 runtime
+        env:
+          PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+          EXPECTED_PYTHON_ROOT: ${{ runner.temp }}/ci-toolcache-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import os
+          import ssl
+          import sys
+          from pathlib import Path
+
+          setup_python_path = os.environ.get("PYTHON_PATH", "")
+          expected_python_root = os.environ.get("EXPECTED_PYTHON_ROOT", "")
+          if not setup_python_path or not expected_python_root:
+              raise SystemExit("::error::setup-python python-path and expected job-scoped Python root are required")
+          setup_path = Path(setup_python_path)
+          expected_root_path = Path(expected_python_root)
+          selected_path = Path(sys.executable)
+          if not setup_path.is_absolute() or not expected_root_path.is_absolute() or not selected_path.is_absolute():
+              raise SystemExit("::error::Python runtime paths must be absolute")
+          try:
+              resolved_expected_root = expected_root_path.resolve(strict=True)
+              resolved_setup = setup_path.resolve(strict=True)
+              resolved_selected = selected_path.resolve(strict=True)
+          except OSError as error:
+              raise SystemExit(f"::error::Selected Python runtime cannot be resolved: {error}") from error
+          if not resolved_setup.is_relative_to(resolved_expected_root):
+              raise SystemExit("::error::setup-python python-path escapes the expected job-scoped Python root")
+          if not resolved_selected.is_relative_to(resolved_expected_root):
+              raise SystemExit("::error::Selected Python executable is outside the expected job-scoped Python root")
+          if resolved_selected != resolved_setup:
+              raise SystemExit(f"::error::Selected Python executable {resolved_selected} does not match setup-python python-path {resolved_setup}")
+          assert sys.version_info[:3] == (3, 13, 12), sys.version
+          assert ssl.create_default_context().get_ca_certs()
+          print("Python 3.13.12 ready")
+          PY
 
       - name: lint
         run: make lint
 
-      - name: compile Python gate sources
+      - name: compile Python gate sources to job scratch
         env:
-          PYTHONDONTWRITEBYTECODE: '1'
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/ci-pycache-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          python3 -m py_compile .github/scripts/docker-publish.py .github/scripts/tests/*.py
-          find .github -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
-          find .github -name '*.pyc' -delete 2>/dev/null || true
+          set -euo pipefail
+          [[ -f .github/scripts/docker-publish.py ]] || { echo '::error::canonical Docker publish gate helper is missing'; exit 1; }
+          mkdir -p "${PYTHONPYCACHEPREFIX}"
+          python3 -m py_compile .github/scripts/*.py .github/scripts/tests/*.py
+          if [[ -n "$(find .github \( -type d -name '__pycache__' -o -name '*.pyc' \) -print -quit)" ]]; then
+            echo '::error::Python bytecode was written into the repository instead of job scratch' >&2
+            exit 1
+          fi
 
       - name: Python gate tests
-        env:
-          PYTHONDONTWRITEBYTECODE: '1'
         run: python3 -m unittest discover -s .github/scripts/tests -v
 
       - name: compose config
@@ -44,14 +134,51 @@ jobs:
       - name: test
         run: make test
 
-      - name: build api
-        run: docker build --target api .
-
-      - name: build migrate
-        run: docker build --target migrate .
-
-      - name: build converter
-        run: docker build --target converter .
+      - name: build production images with test SemVer and verify runtime config version
+        env:
+          TEST_VERSION: '1.2.3-alpha.1+build.42'
+          TEST_REVISION: ${{ github.sha }}
+          IMAGE_PREFIX: ci-fake-filesystem
+        run: |
+          set -euo pipefail
+          docker build \
+            --target api \
+            --build-arg "DIGITALYGO_CONTAINER_VERSION=${TEST_VERSION}" \
+            --build-arg "DIGITALYGO_CONTAINER_REVISION=${TEST_REVISION}" \
+            --tag "${IMAGE_PREFIX}-api:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            .
+          docker build \
+            --target migrate \
+            --build-arg "DIGITALYGO_CONTAINER_VERSION=${TEST_VERSION}" \
+            --build-arg "DIGITALYGO_CONTAINER_REVISION=${TEST_REVISION}" \
+            --tag "${IMAGE_PREFIX}-migrate:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            .
+          docker build \
+            --target converter \
+            --build-arg "DIGITALYGO_CONTAINER_VERSION=${TEST_VERSION}" \
+            --build-arg "DIGITALYGO_CONTAINER_REVISION=${TEST_REVISION}" \
+            --tag "${IMAGE_PREFIX}-converter:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            .
+          for component in api migrate converter; do
+            image="${IMAGE_PREFIX}-${component}:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            env_entries="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${image}")"
+            version_entry="$(printf '%s\n' "${env_entries}" | grep -F 'DIGITALYGO_CONTAINER_VERSION=' || true)"
+            expected_entry="DIGITALYGO_CONTAINER_VERSION=${TEST_VERSION}"
+            if [[ "${version_entry}" != "${expected_entry}" ]]; then
+              echo "::error::Production image ${component} runtime config version mismatch: expected ${expected_entry}, got ${version_entry}" >&2
+              exit 1
+            fi
+            label_version="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "${image}")"
+            if [[ "${label_version}" != "${TEST_VERSION}" ]]; then
+              echo "::error::Production image ${component} OCI version label mismatch: expected ${TEST_VERSION}, got ${label_version}" >&2
+              exit 1
+            fi
+            label_revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${image}")"
+            if [[ "${label_revision}" != "${TEST_REVISION}" ]]; then
+              echo "::error::Production image ${component} OCI revision label mismatch: expected ${TEST_REVISION}, got ${label_revision}" >&2
+              exit 1
+            fi
+          done
 
       - name: upload coverage
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1

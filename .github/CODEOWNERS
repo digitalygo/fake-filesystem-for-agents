@@ -10,6 +10,9 @@
 # GitHub configuration
 .github/** @lucanori
 
+# Security vulnerability register and weekly inventory
+.security/** @lucanori @lorenzocamporesi
+
 # Docker-related files
 Dockerfile @lucanori
 docker* @lucanori
@@ -20,9 +23,6 @@ docker* @lucanori
 
 # Markdownlint configuration
 .markdownlint* @lucanori
-
-# Release configuration
-.releaserc.json @lucanori
 
 # Documentation
 docs/** @lucanori
